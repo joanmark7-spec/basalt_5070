@@ -343,7 +343,10 @@ class Routes(unittest.TestCase):
                     self.assertEqual((text, calls), (talk, []))
 
     def test_non_streaming_truncated_native_call_does_not_leak(self):
-        for script in (HEADER + "edit_file" + ENVELOPE + END, HEADER + ENVELOPE + END):
+        # pad the path so the cut sits past the 2048-token floor the Anthropic layer lifts to
+        args = dict(ARGS, path=ARGS["path"] + "p" * 2100)
+        env = TOOL_JSON + '{"name":"edit_file","args":' + json.dumps(args, separators=(",", ":")) + "}"
+        for script in (HEADER + "edit_file" + env + END, HEADER + env + END):
             tok = service().tok
             cut = len(tok.encode(script[:script.index("old_string")], parse_special=True))
             for path, extra in (self.OPENAI, self.ANTHROPIC):

@@ -416,8 +416,14 @@ class Seam(unittest.TestCase):
         d = DeepSeek41()
         full = CALLS + invoke("get_time", city="Tokyo", n=("123", False)) + CALLS_END
         cut = full.index("kyo")
+        raw_script = tok.encode(full, parse_special=True) + tok.encode(EOS, parse_special=True)
+        # the Anthropic floor lifts caps below 2048: its cut must sit past the floor, mid-call
+        lead = "p" * 2100
+        padded = CALLS + lead + invoke("get_time", city="Tokyo", n=("123", False)) + CALLS_END
+        cut_padded = len(CALLS) + len(lead) + invoke("get_time", city="Tokyo", n=("123", False)).index("kyo")
+        padded_script = tok.encode(padded, parse_special=True) + tok.encode(EOS, parse_special=True)
         eng = MockEngine(tok, full, max_context=4096)
-        eng.scripts = [tok.encode(full, parse_special=True) + tok.encode(EOS, parse_special=True)]
+        eng.scripts = [raw_script]
         eng.script = eng.scripts[0]
         svc = Service(eng, tok, d.template(""), dialect=d, model_name="ds")
         httpd = serve(svc, port=0)
@@ -435,8 +441,10 @@ class Seam(unittest.TestCase):
             self.assertNotIn("tool_calls", body["choices"][0]["message"])
 
             # 2) Non-streaming Anthropic truncated call must NOT leak as tool_use
+            eng.scripts = [padded_script]      # past the 2048-token Anthropic floor
+            eng.script = eng.scripts[0]
             req = urllib.request.Request(base + "/v1/messages", data=json.dumps({
-                "model": "ds", "max_tokens": cut, "thinking": {"type": "disabled"}, "stream": False,
+                "model": "ds", "max_tokens": cut_padded, "thinking": {"type": "disabled"}, "stream": False,
                 "tools": [{"name": "get_time", "input_schema": {"type": "object"}}],
                 "messages": [{"role": "user", "content": "time?"}]}).encode(),
                 headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
@@ -446,6 +454,8 @@ class Seam(unittest.TestCase):
             self.assertEqual([b for b in abody["content"] if b["type"] == "tool_use"], [])
 
             # 3) Complete call still returns tool_calls / tool_use in non-streaming
+            eng.scripts = [raw_script]         # the exact-args completion runs on the raw script
+            eng.script = eng.scripts[0]
             req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps({
                 "model": "ds", "max_tokens": 500, "reasoning_effort": "none", "stream": False,
                 "tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],

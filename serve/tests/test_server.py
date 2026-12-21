@@ -24,7 +24,7 @@ from serve.util.text import ByteTokenizer, control_literals  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CTX = 4096
-ANSWER = "xy" * 1000
+ANSWER = "xy" * 1100     # >= 2048 so a floored Anthropic cap still cuts mid-script
 
 
 class RecordingEngine(MockEngine):
@@ -172,6 +172,8 @@ class MaxTokens(unittest.TestCase):
                             ("anthropic", {"max_tokens": 1500})]:
             with self.subTest(api=api, budget=budget):
                 want = budget.get("max_completion_tokens") or budget["max_tokens"]
+                if api == "anthropic" and want < 2048:
+                    want = 2048        # the minimum output floor lifts a small Anthropic cap
                 s, b, _, ct = self.call(api, **budget)
                 self.assertEqual(s, 200, b)
                 self.assertEqual(self.engine.last_max_new, want)
@@ -925,7 +927,8 @@ class UnfinishedToolCall(unittest.TestCase):
 
     def test_a_call_cut_at_the_token_limit(self):
         """The same cut by max_tokens: "length" / "max_tokens"; whole answers leave the call out in both APIs."""
-        a = self.answers(self.CUT + "rest of the file, never reached" * 40, max_tokens=len(self.CUT))
+        pad = "x" * 2100     # the cut must sit past the 2048-token floor the Anthropic layer lifts to
+        a = self.answers(self.CUT + pad, max_tokens=len(self.CUT) + len(pad))
         self.assertEqual((a["openai", False], a["anthropic", False]), (("length", []), ("max_tokens", [])))
         self.assertEqual((a["openai", True][0], a["anthropic", True][0]), ("length", "max_tokens"))
 

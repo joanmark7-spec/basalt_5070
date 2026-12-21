@@ -2,6 +2,8 @@
 
 База: upstream v0.10.0 (`a4cfc94`), ветка `qwen4-5070`. Детали — в `AUDIT.md`.
 
+> **21.12.2026 — смена целевой модели:** единицей оптимизации становится **`Swift-Qwen4-35B-A3B-NVFP4.basalt`** (ukisai, HF), не STQ 2.75. Активный план — `SM120_OPTIMIZATION_ROADMAP.md` (+ `SWIFT_MODEL_AUDIT.md`, `GPU_AUDIT.md`); заморожен до approval gate. Эта таблица сохраняет историю этапов 1–7.
+
 | Этап | Содержание | Статус | Критерий готовности |
 |---|---|---|---|
 | 1. Baseline | `scripts/check-5070.*`, `scripts/bench-5070.*`, матрица B1–B7 на RTX 5070 | ⬜ на вашем ПК | `baseline-results.md` заполнен, коммит |

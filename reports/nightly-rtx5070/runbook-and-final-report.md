@@ -4,6 +4,7 @@
 
 **PARTIALLY COMPLETE** — expected without GPU and Windows (mission §8).
 
+- **PR: https://github.com/joanmark7-spec/basalt_5070/pull/1** (open, base `qwen4-5070`, head `nightly/rtx5070-optimization`).
 - DONE: env/git audit, CPU baseline, contract flag audit, the P0 floor
   fix (test-first, [OWNER CONFIRM]), its3 regression tests, 8
   guarantee-preserving collateral adaptations, docs-search fix, PS7 parse
@@ -22,7 +23,7 @@
 | `90344bafd` | **[OWNER CONFIRM]** floor: small Anthropic/Responses caps → 2048, absent → 4096 (post-prepare, room-clamped; OpenAI exempt) + 3 regression tests |
 | `b3efe9b63` | 8 existing tests adapted to the floor — guarantees kept, cut points moved past it |
 | `bc9d26c2d` | docs search: fork worklogs out of the index (TOP-8 pollution + idf drift) |
-| _reports commit_ | this reports/ directory |
+| `1291a0d83` | this reports/ directory (6 files) |
 
 (Prior task commits `d8b74db`/`a9ecee2`/`fa69ef2` and the stage commits
 are already on the same branch/base.)

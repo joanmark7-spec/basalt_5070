@@ -89,5 +89,5 @@
 - Commits for this mission: `90344bafd` (floor, [OWNER CONFIRM]),
   `b3efe9b63` (collateral test adaptations), `bc9d26c2d` (docs search),
   plus the report commit (see runbook).
-- PR: created at Phase J against base `qwen4-5070` on
-  `joanmark7-spec/basalt_5070` — link in runbook-and-final-report.md.
+- PR: **https://github.com/joanmark7-spec/basalt_5070/pull/1** (Phase J),
+  base `qwen4-5070`, head `nightly/rtx5070-optimization`, state open.

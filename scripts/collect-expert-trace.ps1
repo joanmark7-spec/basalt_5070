@@ -19,6 +19,15 @@
 # Trace completeness: a workload counts as completed only if HTTP status is 2xx, the body is valid
 # JSON with a non-empty choice (content or tool_calls), and the trace artifacts (.prof, routing.bin)
 # exist at the end. Failures keep their exact response bodies and make the exit nonzero.
+#   * A workload that requires a tool call (w08) must return a REAL tool_call: non-empty
+#     tool_calls with function.name == the required tool and function.arguments that parse as
+#     JSON. Plain text (or a wrong tool name / non-JSON arguments) is a FAILURE, never a pass.
+#   * The .prof must be (re)written AT OR AFTER the START of the LAST workload - a profile
+#     saved earlier in the run does not reflect the final state and fails the experiment;
+#     bounded ping triggers force the periodic save to fire after the last workload.
+#   * Every parameter the Swift preset specifies (model, gpu, kv, max-context, drafter, spec,
+#     ple-io, vision, max-running, server port) is passed to serve EXPLICITLY - no implicit
+#     engine/server defaults - and the effective command is recorded in serve.command.txt.
 #
 # Compatible with Windows PowerShell 5.1 and pwsh 7 (no ternary, no -SkipHttpErrorCheck).
 param(
@@ -28,7 +37,7 @@ param(
     [string]$Preset = "presets/qwen4-5070.json",
     [string]$OutRoot = "bench-results/expert-trace",
     [string]$ServerHost = "127.0.0.1",
-    [int]$Port = 8080,
+    [int]$Port = -1,                # -1 = preset server.port (explicit preset value; never a silent default)
     [string[]]$ServeArgs = @(),       # extra serve words as an ARRAY (never split on spaces)
     [int]$ReadyTimeoutSec = 180,
     [int]$HttpTimeoutSec = 300,
@@ -38,29 +47,44 @@ param(
 $ErrorActionPreference = "Continue"
 if ($PSScriptRoot) { Set-Location (Split-Path -Parent $PSScriptRoot) }
 
-function Resolve-PresetField([string]$presetPath, [string]$field) {
+function Read-SwiftPreset([string]$presetPath) {
+    # Every field the serve command needs must be present in the preset: a missing key is a
+    # setup failure, never a silent engine/server default (review: exclude implicit defaults).
     if (-not (Test-Path -LiteralPath $presetPath)) { throw "preset not found: $presetPath" }
     $text = Get-Content -LiteralPath $presetPath -Raw -Encoding UTF8
     $text = ($text -split "`n" | ForEach-Object { if ($_ -match '^\s*//') { '' } else { $_ } }) -join "`n"
     $j = $text | ConvertFrom-Json
-    $v = $j.models[0].$field
-    if (-not $v) { throw "preset $presetPath has models[0].$field" }
-    return "$v"
+    $m0 = $j.models[0]
+    if (-not $m0) { throw "preset $presetPath has models[0]" }
+    foreach ($f in @("model", "alias", "gpu", "max-running", "vision", "kv", "max-context", "drafter", "spec", "ple-io")) {
+        $v = $m0.$f
+        if (-not $v -and $v -ne 0) { throw "preset $presetPath has models[0].$f" }
+    }
+    if (-not $j.server -or -not $j.server.port) { throw "preset $presetPath has server.port" }
+    $base = Split-Path -Parent (Resolve-Path -LiteralPath $presetPath)
+    return @{
+        model      = [IO.Path]::GetFullPath((Join-Path $base $m0.model))
+        alias      = "$($m0.alias)"
+        gpu        = "$($m0.gpu)"
+        maxRunning = "$($m0.'max-running')"
+        vision     = "$($m0.vision)"
+        kv         = "$($m0.kv)"
+        maxContext = "$($m0.'max-context')"
+        drafter    = "$($m0.drafter)"
+        spec       = "$($m0.spec)"
+        pleIo      = "$($m0.'ple-io')"
+        port       = [int]$j.server.port
+    }
 }
 
 # ---- setup guards (exit 2) ---------------------------------------------------
-$BaseUrl = "http://${ServerHost}:$Port"
-if (-not $Model) {
-    try {
-        $rel = Resolve-PresetField $Preset "model"
-        $base = Split-Path -Parent (Resolve-Path -LiteralPath $Preset)
-        $Model = [IO.Path]::GetFullPath((Join-Path $base $rel))
-    } catch { Write-Host "STATUS: SETUP FAILED - $($_.Exception.Message)"; exit 2 }
-}
+try { $PresetCfg = Read-SwiftPreset $Preset }
+catch { Write-Host "STATUS: SETUP FAILED - $($_.Exception.Message)"; exit 2 }
+if (-not $Model) { $Model = $PresetCfg.model }
 $Model = [IO.Path]::GetFullPath($Model)
-if (-not $ApiModel) {
-    try { $ApiModel = Resolve-PresetField $Preset "alias" } catch { $ApiModel = "qwen4-5070" }
-}
+if (-not $ApiModel) { $ApiModel = $PresetCfg.alias }
+if ($Port -lt 0) { $Port = $PresetCfg.port }
+$BaseUrl = "http://${ServerHost}:$Port"
 if (-not (Test-Path -LiteralPath $Model)) {
     Write-Host "STATUS: BLOCKED - model not found: $Model (identity from preset $Preset; USER VERIFICATION PENDING)"
     exit 2
@@ -120,7 +144,7 @@ $w = @(
     @{ id = "w07-refactor"; tools = $false; prompt =
         "Refactor this function for clarity without changing behavior; return code only.`n`n" +
         "def calc(xs):`n    t = 0`n    for x in xs:`n        if x > 0:`n            t = t + x * 2`n        else:`n            t = t + 1`n    return t" },
-    @{ id = "w08-tool-calling"; tools = $true; prompt =
+    @{ id = "w08-tool-calling"; tools = $true; requireTool = "get_file_info"; prompt =
         "Call the provided get_file_info tool for path C:/Windows/win.ini. Do not answer in text; use the tool." },
     @{ id = "w09-multistep-debug"; tools = $false; prompt =
         "A Windows service starts and exits with code 3. List a 4-step read-only diagnostic plan (no changes). Steps only." },
@@ -170,11 +194,21 @@ function Invoke-ChatRequest([string]$url, [string]$bodyJson, [int]$timeoutSec) {
 # ---- start server (pre-quoted argument line; Start-Process does not quote) ---
 $saveProf = $prof -replace '\\', '/'
 $saveRouting = $routing -replace '\\', '/'
+# Every Swift-preset parameter is passed explicitly (no implicit engine/server defaults):
+# gpu, kv, max-context, drafter, spec, ple-io (entry), vision, max-running + port below.
 $argList = @("serve", $Model,
+             "--gpu", $PresetCfg.gpu,
+             "--kv", $PresetCfg.kv,
+             "--max-context", $PresetCfg.maxContext,
+             "--drafter", $PresetCfg.drafter,
+             "--spec", $PresetCfg.spec,
+             "--ple-io", $PresetCfg.pleIo,
+             "--vision", $PresetCfg.vision,
+             "--max-running", $PresetCfg.maxRunning,
              "--expert-profile-save", $saveProf,
              "--expert-profile-save-every", "$SaveEveryMinutes",
              "--dump-routing", $saveRouting,
-             "--stats", "--max-running", "1")
+             "--stats")
 $hasPort = $false
 foreach ($a in $ServeArgs) { if ($a -eq "--port" -or $a -like "--port=*") { $hasPort = $true } }
 if (-not $hasPort) { $argList += @("--port", "$Port") }
@@ -219,8 +253,10 @@ Write-Host "Server ready: pid $($p.Id) on $BaseUrl"
 $manifest = New-Object System.Collections.Generic.List[string]
 $failures = 0
 $i = 0
+$lastWorkloadStart = $null
 foreach ($wk in $w) {
     $i++
+    if ($i -eq $w.Count) { $lastWorkloadStart = [DateTime]::UtcNow }
     $id = $wk.id
     $promptHash = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($wk.prompt))) -Algorithm SHA256).Hash.ToLower()
     $bodyObj = @{ model = $ApiModel; messages = @(@{ role = "user"; content = $wk.prompt }); temperature = 0.0; max_tokens = 512 }
@@ -235,6 +271,7 @@ foreach ($wk in $w) {
     $completed = $false
     $reason = ""
     $toolCalls = $false
+    $toolName = ""
     if ($r.error) { $reason = "transport error: $($r.error)" }
     elseif ($r.status -lt 200 -or $r.status -ge 300) { $reason = "HTTP $($r.status); body preserved in http-$id.json" }
     elseif ([string]::IsNullOrWhiteSpace($r.body)) { $reason = "empty response body" }
@@ -250,8 +287,33 @@ foreach ($wk in $w) {
                 if ($msg -and $msg.content -and ("$($msg.content)".Trim().Length -gt 0)) { $hasContent = $true }
                 if ($msg -and $msg.tool_calls -and @($msg.tool_calls).Count -gt 0) { $hasTools = $true }
                 $toolCalls = $hasTools
-                if ($hasContent -or $hasTools) { $completed = $true }
-                else { $reason = "neither content nor tool_calls in choices[0]" }
+                # real tool_call inspection: name + JSON-serializable arguments
+                $toolArgsRaw = ""
+                $toolArgsOk = $false
+                if ($hasTools) {
+                    $tc0 = @($msg.tool_calls)[0]
+                    if ($tc0 -and $tc0.PSObject.Properties['function'] -and $tc0.function) {
+                        if ($tc0.function.PSObject.Properties['name']) { $toolName = "$($tc0.function.name)" }
+                        if ($tc0.function.PSObject.Properties['arguments']) { $toolArgsRaw = "$($tc0.function.arguments)" }
+                    }
+                    if ($toolArgsRaw -ne "") {
+                        try { $null = $toolArgsRaw | ConvertFrom-Json; $toolArgsOk = $true } catch { $toolArgsOk = $false }
+                    }
+                }
+                if ($wk.ContainsKey('requireTool') -and $wk.requireTool) {
+                    # this workload must produce a REAL tool call - plain text never passes
+                    if (-not $hasTools) {
+                        if ($hasContent) { $reason = "plain text response, but a real tool_call '$($wk.requireTool)' was required" }
+                        else { $reason = "neither content nor tool_calls in choices[0]" }
+                    } elseif ($toolName -ne $wk.requireTool) {
+                        $reason = "tool_call name '$toolName' != required '$($wk.requireTool)'"
+                    } elseif (-not $toolArgsOk) {
+                        $reason = "tool_call '$toolName' arguments are not valid JSON: $toolArgsRaw"
+                    } else { $completed = $true }
+                } else {
+                    if ($hasContent -or $hasTools) { $completed = $true }
+                    else { $reason = "neither content nor tool_calls in choices[0]" }
+                }
             }
         } catch { $reason = "invalid JSON: $($_.Exception.Message)" }
     }
@@ -260,25 +322,34 @@ foreach ($wk in $w) {
     $toolStr = "false"
     if ($toolCalls) { $toolStr = "true" }
     $reasonSafe = ($reason -replace '\\', '\\\\' -replace '"', "'")
-    $manifest.Add(('{{"workload":"{0}","prompt_sha256":"{1}","http_status":{2},"completed":{3},"tool_calls":{4},"latency_ms":{5},"reason":"{6}","response":"http-{0}.json"}}' -f `
-        $id, $promptHash, $r.status, $completedStr, $toolStr, $r.ms, $reasonSafe))
+    $toolNameSafe = ($toolName -replace '\\', '\\\\' -replace '"', "'")
+    $manifest.Add(('{{"workload":"{0}","prompt_sha256":"{1}","http_status":{2},"completed":{3},"tool_calls":{4},"tool_name":"{5}","latency_ms":{6},"reason":"{7}","response":"http-{0}.json"}}' -f `
+        $id, $promptHash, $r.status, $completedStr, $toolStr, $toolNameSafe, $r.ms, $reasonSafe))
     if (-not $completed) { $failures++ }
     Start-Sleep -Seconds 1
 }
 $manifest | ForEach-Object { $_ | Out-File -Append -Encoding utf8 $manifestPath }
 
-# ---- ensure the periodic profile save actually happened ----------------------
+# ---- ensure the profile was (re)written AFTER the last workload --------------
 # Saves fire between requests every SaveEveryMinutes MINUTES (flags.toml), so issue small
-# trigger requests until the file appears; bounded by SaveWaitSec.
+# trigger requests until the profile exists AND its mtime is at/after the start of the LAST
+# workload (a profile saved earlier does not reflect the final state). Bounded by SaveWaitSec.
+function Test-ProfUpdated {
+    if (-not (Test-Path -LiteralPath $prof)) { return $false }
+    if (-not $lastWorkloadStart) { return $false }
+    return ((Get-Item -LiteralPath $prof).LastWriteTimeUtc -ge $lastWorkloadStart)
+}
 $triggers = 0
 $swSave = [System.Diagnostics.Stopwatch]::StartNew()
-while (-not (Test-Path -LiteralPath $prof) -and $swSave.Elapsed.TotalSeconds -lt $SaveWaitSec) {
+while ((-not (Test-ProfUpdated)) -and $swSave.Elapsed.TotalSeconds -lt $SaveWaitSec) {
     $triggers++
     $bodyJson = (@{ model = $ApiModel; messages = @(@{ role = "user"; content = "ping" }); max_tokens = 1; temperature = 0.0 } | ConvertTo-Json -Depth 8)
     $null = Invoke-ChatRequest "$BaseUrl/v1/chat/completions" $bodyJson 60
     Start-Sleep -Seconds 5
 }
-$profOk = Test-Path -LiteralPath $prof
+$profExists = Test-Path -LiteralPath $prof
+$profUpdated = Test-ProfUpdated
+$profOk = $profUpdated    # exists-but-stale = failure, not a pass
 $routingOk = (Test-Path -LiteralPath $routing) -and ((Get-Item -LiteralPath $routing).Length -gt 0)
 if (-not $profOk) { $failures++ }
 if (-not $routingOk) { $failures++ }
@@ -287,7 +358,8 @@ if (-not $routingOk) { $failures++ }
 $gitLine = "unknown"
 if ($gitRev) { $gitLine = $gitRev }
 $profTxt = "MISSING"
-if ($profOk) { $profTxt = "present" }
+if ($profOk) { $profTxt = "present, updated after last workload: YES" }
+elseif ($profExists) { $profTxt = "present but NOT updated after last workload: NO (stale; save did not fire after the final workload)" }
 $routingTxt = "MISSING/empty"
 if ($routingOk) { $routingTxt = "present" }
 @(
@@ -303,7 +375,7 @@ if ($routingOk) { $routingTxt = "present" }
 
 Write-Host ""
 Write-Host "Trace dir: $runDir"
-Write-Host "Workloads failed: $failures ; profile: $profOk ; routing: $routingOk"
+Write-Host "Workloads failed: $failures ; profile updated after last workload: $profUpdated ; routing: $routingOk"
 Write-Host $pidLine
 if ($failures -gt 0) {
     Write-Host "STATUS: FAILED - $failures required item(s) failed; see manifest.jsonl and http-*.json"

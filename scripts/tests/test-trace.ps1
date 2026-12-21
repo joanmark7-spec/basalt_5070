@@ -2,7 +2,9 @@
 # using the mock basalt server (no model, no GPU). Covers: configurable port + endpoint
 # consistency, argv quoting (spaces), HTTP 400/500/badjson/empty/timeout handling,
 # pre-existing server refusal (never touched), immediate-exit readiness failure,
-# artifact completeness, no-force-kill (server left running), unique run dirs.
+# artifact completeness, no-force-kill (server left running), unique run dirs,
+# explicit Swift-preset serve flags, .prof update-after-last-workload, and real
+# tool-call validation (wrong name / bad JSON args / plain text = FAIL).
 $ErrorActionPreference = "Continue"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent $here)
@@ -82,6 +84,14 @@ function Read-Pid([string]$runDir) {
 function Stop-Mock([int]$pid2) {
     if ($pid2 -gt 0) { try { Stop-Process -Id $pid2 -Force -ErrorAction Stop } catch { } }
 }
+# asserts that flag/value appear as ADJACENT ARGV lines in the mock's audit trail
+function Test-ArgvPair([string]$infoText, [string]$flag, [string]$val) {
+    $lines = @($infoText -split "`r?`n")
+    for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+        if ($lines[$i] -eq "ARGV $flag" -and $lines[$i + 1] -eq "ARGV $val") { return $true }
+    }
+    return $false
+}
 
 $portBase = Get-Random -Minimum 18000 -Maximum 18900   # random: stale mocks from earlier runs must not collide
 
@@ -109,6 +119,20 @@ Check "serve.command.txt records --port" ((Get-Content -LiteralPath (Join-Path $
 $info = Get-Content -LiteralPath $info1 -Raw
 Check "mock argv received model path with spaces as ONE token" ($info -match ("ARGV " + [regex]::Escape($model)))
 Check-Out "mock argv received 'hello world' as ONE token" ($info -match "ARGV hello world") @{out = $info}
+# review fix #2: EVERY Swift-preset parameter passed to serve explicitly
+Check "preset --gpu 0 explicit" (Test-ArgvPair $info "--gpu" "0")
+Check "preset --kv int8 explicit" (Test-ArgvPair $info "--kv" "int8")
+Check "preset --max-context 131072 explicit" (Test-ArgvPair $info "--max-context" "131072")
+Check "preset --drafter dflash2 explicit" (Test-ArgvPair $info "--drafter" "dflash2")
+Check "preset --spec 8 explicit" (Test-ArgvPair $info "--spec" "8")
+Check "preset --ple-io direct explicit" (Test-ArgvPair $info "--ple-io" "direct")
+Check "preset --vision off explicit" (Test-ArgvPair $info "--vision" "off")
+Check "preset --max-running 1 explicit" (Test-ArgvPair $info "--max-running" "1")
+# review fix #4: real tool_call validated (name recorded)
+$w08_1 = @($manifest | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 tool_name recorded as get_file_info" ($w08_1.tool_name -eq "get_file_info")
+# review fix #3: .prof updated after the last workload
+Check "summary: profile updated after last workload: YES" ((Get-Content -LiteralPath (Join-Path $rd "summary.md") -Raw) -match "updated after last workload: YES")
 $listen = [regex]::Match($info, 'LISTEN (\d+)').Groups[1].Value
 $reqHost = [regex]::Match($info, 'Host=127\.0\.0\.1:(\d+)').Groups[1].Value
 Check "readiness port == request port ($listen vs $reqHost)" ($listen -eq "$p1" -and $reqHost -eq "$p1")
@@ -211,6 +235,65 @@ Check "summary reports trigger requests" ((Get-Content -LiteralPath (Join-Path $
 $pid9 = Read-Pid $d9
 Check "server still running after ok-late" (Test-Tcp $p9)
 Stop-Mock $pid9
+
+Write-Host "== case 10: w08 plain text (no real tool_call) -> FAIL, others OK =="
+$p10 = $portBase + 10
+$r = Invoke-Trace @{
+    MOCK_MODE = "w08-text"; MOCK_INFO = (Join-Path $tmp "info10.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o10"), "-Port", "$p10", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d10 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o10") -Directory)[0].FullName
+$m10 = @(Get-Content -LiteralPath (Join-Path $d10 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+$w10 = @($m10 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 NOT completed (plain text never passes)" (-not $w10.completed)
+Check "reason records plain-text failure" ($w10.reason -match "plain text")
+Check "w08 tool_calls false" (-not $w10.tool_calls)
+Check "the other 9 workloads completed" (@($m10 | Where-Object { $_.workload -ne "w08-tool-calling" -and -not $_.completed }).Count -eq 0)
+$pid10 = Read-Pid $d10
+if (Test-Tcp $p10) { Stop-Mock $pid10 }
+
+Write-Host "== case 11: w08 wrong tool name -> FAIL =="
+$p11 = $portBase + 11
+$r = Invoke-Trace @{
+    MOCK_MODE = "w08-wrong-tool"; MOCK_INFO = (Join-Path $tmp "info11.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o11"), "-Port", "$p11", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d11 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o11") -Directory)[0].FullName
+$m11 = @(Get-Content -LiteralPath (Join-Path $d11 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+$w11 = @($m11 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 NOT completed (wrong name fails)" (-not $w11.completed)
+Check "reason records the name mismatch" ($w11.reason -match "name")
+Check "tool_name recorded as read_file" ($w11.tool_name -eq "read_file")
+$pid11 = Read-Pid $d11
+if (Test-Tcp $p11) { Stop-Mock $pid11 }
+
+Write-Host "== case 12: w08 tool arguments not valid JSON -> FAIL =="
+$p12 = $portBase + 12
+$r = Invoke-Trace @{
+    MOCK_MODE = "w08-bad-args"; MOCK_INFO = (Join-Path $tmp "info12.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o12"), "-Port", "$p12", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d12 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o12") -Directory)[0].FullName
+$m12 = @(Get-Content -LiteralPath (Join-Path $d12 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+$w12 = @($m12 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 NOT completed (bad args fail)" (-not $w12.completed)
+Check "reason records invalid JSON arguments" ($w12.reason -match "not valid JSON")
+Check "tool_name still get_file_info" ($w12.tool_name -eq "get_file_info")
+$pid12 = Read-Pid $d12
+if (Test-Tcp $p12) { Stop-Mock $pid12 }
+
+Write-Host "== case 13: profile exists but NOT updated after last workload -> FAIL =="
+$p13 = $portBase + 13
+$r = Invoke-Trace @{
+    MOCK_MODE = "stale-prof"; MOCK_INFO = (Join-Path $tmp "info13.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o13"), "-Port", "$p13", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d13 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o13") -Directory)[0].FullName
+Check "stale profile file exists (the defect is staleness, not absence)" (Test-Path -LiteralPath (Join-Path $d13 "swift-expert.prof"))
+Check "summary records NOT updated (NO)" ((Get-Content -LiteralPath (Join-Path $d13 "summary.md") -Raw) -match "updated after last workload: NO")
+Check "stdout says updated: False" ($r.out -match "updated after last workload: False")
+$pid13 = Read-Pid $d13
+if (Test-Tcp $p13) { Stop-Mock $pid13 }
 
 # stop every server this test started (read pids BEFORE deleting their directories)
 Get-ChildItem -LiteralPath $tmp -Directory -ErrorAction SilentlyContinue | ForEach-Object {

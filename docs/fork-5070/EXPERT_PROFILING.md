@@ -28,11 +28,12 @@
 ## 2. План сбора (скрипт: `scripts\collect-expert-trace.ps1`)
 
 1. Прогоны последовательные, `--max-running 1`, один сервер; **10 фиксированных workload'ов** `w01-cpp-inspect … w10-perf-analysis` (C++/CUDA/Python/навигация по репо/сборка/PowerShell/refactor/tool-calling/многошаговый/perf — ограничены, read-only, одинаковы в каждой сессии; w08 отправляет tools JSON).
-2. Флаги на сервер (из `data/flags.toml`): `--expert-profile-save <prof>` + `--expert-profile-save-every N` — **N в МИНУТАХ**, снапшоты делаются на QUIT и *между запросами*; скрипт поэтому шлёт ограниченные ping-запросы и ждёт появления `.prof` (poll), **никогда не убивает** сервер ради flush; `--dump-routing routing.bin`, `--stats`, `--max-running 1`, `--port`.
+2. Флаги на сервер (из `data/flags.toml`): `--expert-profile-save <prof>` + `--expert-profile-save-every N` — **N в МИНУТАХ**, снапшоты делаются на QUIT и *между запросами*; скрипт шлёт ping-запросы, пока `.prof` **не перезаписан НЕ РАНЬШЕ начала последнего workload** (файл из середины прогона отражает неполное состояние → exit 1), **никогда не убивает** сервер ради flush; `--dump-routing routing.bin`, `--stats`, `--port`. **ВСЕ параметры Swift-пресета передаются явно**: `--gpu`, `--kv`, `--max-context`, `--drafter`, `--spec`, `--ple-io`, `--vision`, `--max-running`, `--port` (server.port) — неявных дефолтов нет; эффективная команда в `serve.command.txt`.
 3. Порт/адрес: один параметр `-Port` (дефолт 8080 — `server.port`, flags.toml:500) → единый `BaseUrl` для TCP-предпроверки, readiness-петли и ВСЕХ HTTP-запросов (захардкоженных 8080 нет); занятый порт → exit 2 без касания чужого процесса. Доп. флаги — через `-ServeArgs` (параметр-массив, пробелы сохраняются).
 4. Exit-коды: 0 = все 10 workload'ов завершены и оба артефакта (`.prof`, непустой `routing.bin`) получены; 1 = провал workload/артефакта (тела ответов сохраняются в `http-*.json`, причина — в `manifest.jsonl`); 2 = setup; 3 = readiness (сервер оставлен работать, PID + инструкция вручную).
-5. Затем: `tools/analyze_expert_profile.py prof|routing|report` → таблицы частот, per-layer топ-эксперты, mean reuse distance, валидация record'ов.
-6. Рабочие нагрузки A/B для сравнения стратегий: один и тот же behavioral-набор (10 задач) + фиксированные промпты — идентичные параметры в обеих ветвях.
+5. **Tool calling (w08):** ответ обязан содержать НАСТОЯЩИЙ `tool_calls` с `function.name == get_file_info` и `function.arguments`, разбирающимся в JSON; обычный текст, неверное имя или не-JSON аргументы = провал (причина и `tool_name` в `manifest.jsonl`). Текст никогда не засчитывается.
+6. Затем: `tools/analyze_expert_profile.py prof|routing|report` → таблицы частот, per-layer топ-эксперты, mean reuse distance, валидация record'ов.
+7. Рабочие нагрузки A/B для сравнения стратегий: один и тот же behavioral-набор (10 задач) + фиксированные промпты — идентичные параметры в обеих ветвях.
 
 ## 3. Экспериментальный профиль (только существующий механизм, с откатом)
 
@@ -53,7 +54,7 @@
 |---|---|
 | Механизмы SwapRanker/cache/profile/dump | CONFIRMED (source, §1) |
 | Формат .prof и routing record | CONFIRMED (source, §1) |
-| Скрипты сбора + анализатор | READY — переписаны и покрыты тестами: `collect-expert-trace.ps1` mock **37/37 PASS**, анализатор unittest **30/30** + нативный round-trip **7/7 PASS** (границы самих прогонов на ПК — NOT RUN) |
+| Скрипты сбора + анализатор | READY — переписаны + review-фиксы, покрыты тестами: `collect-expert-trace.ps1` mock **64/64 PASS** (явные флаги пресета, обновление .prof после последнего workload, реальный tool_call), `ple-ab.ps1` **64/64 PASS**, анализатор unittest **30/30** + нативный round-trip **7/7 PASS** (границы прогонов на ПК — NOT RUN) |
 | Сбор traces на coding/debugging/system | **BLOCKED — модель USER VERIFICATION PENDING** |
 | Анализ частот/miss/reuse/PCIe | NOT RUN (ждёт traces) |
 | Экспериментальный профиль + A/B | NOT RUN (ждёт traces; механизм = существующий) |

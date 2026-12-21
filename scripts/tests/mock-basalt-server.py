@@ -13,6 +13,12 @@ Mimics only what the trace script relies on:
       empty     200 with an empty body
       slow      sleeps 10 s then 200 (for timeout tests)
       exit-now  exits 0 immediately without binding (readiness-failure test)
+      stale-prof  writes the .prof/routing artifacts ONLY on the FIRST chat request, so the
+                profile exists but is never updated after the last workload (update-check test)
+      w08-text  always answers with plain text content, even for tool requests (a required
+                tool_call must FAIL as plain text)
+      w08-wrong-tool  tool requests get a tool_call with the WRONG name (must FAIL)
+      w08-bad-args    tool requests get the right name but non-JSON arguments (must FAIL)
   * appends an audit trail to $MOCK_INFO: ARGV entries, the bound LISTEN port, and each
     request's path + Host header, so tests can assert argv quoting and endpoint consistency.
 No model, no GPU, stdlib only.
@@ -28,6 +34,7 @@ INFO = os.environ.get("MOCK_INFO", "")
 PROF = ""
 ROUTING = ""
 PORT = 8080
+REQ_N = 0
 
 
 def info(line):
@@ -77,6 +84,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        global REQ_N
+        REQ_N += 1
         host = self.headers.get("Host", "")
         info("REQ %s Host=%s" % (self.path, host))
         n = int(self.headers.get("Content-Length", "0"))
@@ -95,19 +104,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, "")
         if MODE == "slow":
             time.sleep(10)
-        # artifact creation for ok / ok-late / slow(after sleep)
-        if MODE == "ok" or MODE == "slow":
+        # artifact creation:
+        #   ok/slow        - on EVERY request, so the last workload rewrites the profile
+        #   ok-late        - only on a "ping" trigger (save-wait loop)
+        #   stale-prof     - only on the FIRST request (profile never updated afterwards)
+        if MODE in ("ok", "slow", "w08-text", "w08-wrong-tool", "w08-bad-args"):
+            write_artifacts()
+        if MODE == "stale-prof" and REQ_N == 1:
             write_artifacts()
         if MODE == "ok-late":
             msgs = body.get("messages") or []
             text = msgs[-1].get("content", "") if msgs else ""
             if text == "ping":
                 write_artifacts()
-        has_tools = bool(body.get("tools"))
+        has_tools = bool(body.get("tools")) and MODE != "w08-text"
         if has_tools:
+            name = "get_file_info"
+            args = json.dumps({"path": "C:/Windows/win.ini"})
+            if MODE == "w08-wrong-tool":
+                name = "read_file"
+            if MODE == "w08-bad-args":
+                args = "not-json{{"
             payload = {"choices": [{"message": {"content": None, "tool_calls": [
                 {"id": "call_1", "type": "function",
-                 "function": {"name": "get_file_info", "arguments": json.dumps({"path": "C:/Windows/win.ini"})}}]}}]}
+                 "function": {"name": name, "arguments": args}}]}}]}
         else:
             payload = {"choices": [{"message": {"content": "mock answer"}}]}
         self._send(200, json.dumps(payload))

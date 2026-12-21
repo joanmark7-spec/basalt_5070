@@ -38,7 +38,13 @@ check "second token is the PACK path verbatim (spaces intact, one token)" "[ \"\
 check "--kv present" "grep -qx -- '--kv' '$ARGS2'"
 check "--ple-io present" "grep -qx -- '--ple-io' '$ARGS2'"
 check "label tokens never forwarded (no standalone B1/B5/B7)" "! grep -qxE 'B[0-9]' '$ARGS2'"
+check "B7 passes the valid --pool-affinity p-cores value" "grep -qx -- 'p-cores' '$ARGS2'"
+check "the invalid 'pcores' value never appears" "! grep -qx -- 'pcores' '$ARGS2'"
+check "B7 flag --pool-affinity present" "grep -qx -- '--pool-affinity' '$ARGS2'"
 check "model line recorded in log" "grep -q 'model: $PACKFILE' '$LOG2'"
+check "B4 label is spec-off" "grep -q 'B4 spec-off' '$LOG2'"
+check "B7 label names p-cores" "grep -q 'B7 pool-affinity p-cores' '$LOG2'"
+check "old 'no-drafter' label gone" "! grep -q 'no-drafter' '$LOG2'"
 check "output dir created under the overridden root" "[ -d '$TMP/out' ] && ls -d '$TMP/out'/*/ >/dev/null 2>&1"
 # no duplicated consecutive tokens within one invocation (naive duplication check)
 # shellcheck disable=SC2015  # ok() always exits 0, so || bad never runs on success

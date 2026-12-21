@@ -1,7 +1,9 @@
 # scripts/tests/test-ple-ab.ps1 - deterministic tests for scripts/ple-ab.ps1 with a stub bench.
 # Covers: setup guards, balanced pairing, identical args except --ple-io, unique run dirs,
 # correct CSV columns, UNAVAILABLE (never 0) for missing counters, failure propagation,
-# empty-output detection, paths with spaces. No GPU, no model.
+# empty-output detection, paths with spaces, preset-driven kv/drafter/spec, default long
+# contexts, sampler header/result checks (MEASUREMENT_INCOMPLETE), culture-invariant CSV.
+# No GPU, no model.
 $ErrorActionPreference = "Continue"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent $here)
@@ -75,7 +77,7 @@ $envOut = Join-Path $tmp "o3"
 $r = Invoke-PleAb @{
     STUB_ARGS_FILE = $argsFile
     STUB_STDOUT    = "decode 12.5 tok/s prefill 1000 tok/s ttft 42.0 ms"
-} @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut, "-Pairs", "2")
+} @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut, "-Pairs", "2", "-Contexts", "8192")
 Check "exit code 0" ($r.code -eq 0)
 $dirs = @(Get-ChildItem -LiteralPath $envOut -Directory -ErrorAction SilentlyContinue)
 Check "exactly one experiment directory" ($dirs.Count -eq 1)
@@ -98,6 +100,16 @@ Check "per-run stderr logs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*
 Check "per-run command files exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.command.txt").Count -eq 4)
 Check "per-run sample CSVs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.samples.csv").Count -eq 4)
 Check "model path with spaces recorded in summary" ((Get-Content -LiteralPath (Join-Path $dir1 "summary.md") -Raw) -match [regex]::Escape($model))
+# review fix #1: the CSV header must reach the sampler JOB (jobs see no caller variables)
+$expectedHdr = "timestamp,run_tag,mode,process_count,process_working_set_bytes,process_private_bytes,process_page_faults_total,system_commit_used_bytes,system_available_ram_bytes,system_page_reads_per_sec,disk_read_bytes_per_sec_system,gpu_mem_used_mib,gpu_util_percent"
+$hdr1 = Get-Content -LiteralPath (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.samples.csv")[0].FullName) -TotalCount 1
+Check "samples CSV header passed into the job (got: $hdr1)" ($hdr1 -eq $expectedHdr)
+# review fix #6: Swift preset parameters passed explicitly, no implicit engine defaults
+$cmd0 = Get-Content -LiteralPath (Join-Path $dir1 "c8192-p1-direct.command.txt") -Raw
+Check "command carries preset --kv int8" ($cmd0 -match "--kv\s+int8")
+Check "command carries preset --drafter dflash2" ($cmd0 -match "--drafter\s+dflash2")
+Check "command carries preset --spec 8" ($cmd0 -match "--spec\s+8")
+Check "max_context column present and 8192" (@($rows | Where-Object { $_.max_context -ne "8192" }).Count -eq 0)
 
 # argument checks against the stub recording
 $invs = @(); $cur = $null
@@ -129,14 +141,14 @@ Check "model path with spaces is ONE token" ($mi -ge 0 -and $invs[0][$mi + 1] -e
 Write-Host "== case 4: second experiment gets a fresh directory =="
 $envOut4 = Join-Path $tmp "o4"
 $r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args4.txt"); STUB_STDOUT = "ok" } `
-     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut4, "-Pairs", "1")
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut4, "-Pairs", "1", "-Contexts", "8192")
 Check "exit code 0" ($r.code -eq 0)
 Check "one new directory" (@(Get-ChildItem -LiteralPath $envOut4 -Directory).Count -eq 1)
 
 Write-Host "== case 5: nonzero child exit -> FAILED, script exit 1, no zero-faking =="
 $envOut5 = Join-Path $tmp "o5"
 $r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args5.txt"); STUB_STDOUT = "some output"; STUB_EXIT = "5" } `
-     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut5, "-Pairs", "1")
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut5, "-Pairs", "1", "-Contexts", "8192")
 Check "exit code 1" ($r.code -eq 1)
 Check "STATUS FAILED printed" ($r.out -match "STATUS: FAILED")
 $runs5 = Import-Csv -LiteralPath (Get-ChildItem -LiteralPath $envOut5 -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "runs.csv" })
@@ -146,10 +158,95 @@ Check "exit_code column keeps 5" ($runs5[0].exit_code -eq "5")
 Write-Host "== case 6: empty stdout -> FAILED_EMPTY_OUTPUT =="
 $envOut6 = Join-Path $tmp "o6"
 $r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args6.txt") } `
-     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut6, "-Pairs", "1")
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut6, "-Pairs", "1", "-Contexts", "8192")
 Check "exit code 1" ($r.code -eq 1)
 $runs6 = Import-Csv -LiteralPath (Get-ChildItem -LiteralPath $envOut6 -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "runs.csv" })
 Check "status FAILED_EMPTY_OUTPUT" (@($runs6 | Where-Object { $_.status -eq "FAILED_EMPTY_OUTPUT" }).Count -eq 2)
+
+Write-Host "== case 7: default contexts are short + LONG, preset params in every run =="
+$envOut7 = Join-Path $tmp "o7"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args7.txt"); STUB_STDOUT = "ok" } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut7, "-Pairs", "1")
+Check "exit code 0" ($r.code -eq 0)
+$runs7 = Import-Csv -LiteralPath (Get-ChildItem -LiteralPath $envOut7 -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "runs.csv" })
+Check "6 runs (3 contexts x 2 modes)" ($runs7.Count -eq 6)
+$ctxSeq = ($runs7 | ForEach-Object { $_.max_context }) -join ","
+Check "contexts 8192,8192,32768,32768,65536,65536 (got $ctxSeq)" ($ctxSeq -eq "8192,8192,32768,32768,65536,65536")
+$seq7 = ($runs7 | ForEach-Object { $_.mode }) -join ","
+Check "balanced direct,ram per context (got $seq7)" ($seq7 -eq "direct,ram,direct,ram,direct,ram")
+$invs7 = @(); $cur7 = $null
+Get-Content -LiteralPath (Join-Path $tmp "args7.txt") | ForEach-Object {
+    if ($_ -eq "INVOCATION") { if ($cur7) { $invs7 += ,$cur7 }; $cur7 = @() } else { $cur7 += $_ }
+}
+if ($cur7) { $invs7 += ,$cur7 }
+Check "6 invocations recorded" ($invs7.Count -eq 6)
+$allPreset = $true
+foreach ($inv in $invs7) {
+    $iKv = [array]::IndexOf($inv, "--kv"); $iDr = [array]::IndexOf($inv, "--drafter"); $iSp = [array]::IndexOf($inv, "--spec")
+    if ($iKv -lt 0 -or $inv[$iKv + 1] -ne "int8") { $allPreset = $false }
+    if ($iDr -lt 0 -or $inv[$iDr + 1] -ne "dflash2") { $allPreset = $false }
+    if ($iSp -lt 0 -or $inv[$iSp + 1] -ne "8") { $allPreset = $false }
+}
+Check "every invocation carries preset kv/drafter/spec (int8/dflash2/8)" ($allPreset)
+$cmds7 = @(Get-ChildItem -LiteralPath (Get-ChildItem -LiteralPath $envOut7 -Directory | Select-Object -First 1 | ForEach-Object { $_.FullName }) -Filter "*.command.txt")
+$has32 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "--max-context\s+32768" }).Count -gt 0
+$has65 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "--max-context\s+65536" }).Count -gt 0
+Check "long context 32768 present in commands" ($has32)
+Check "long context 65536 present in commands" ($has65)
+
+Write-Host "== case 8: sampler failure -> MEASUREMENT_INCOMPLETE (never OK), exit 1 =="
+$envOut8 = Join-Path $tmp "o8"
+$r = Invoke-PleAb @{ PLE_TEST_SAMPLER_FAIL = "1"; STUB_ARGS_FILE = (Join-Path $tmp "args8.txt"); STUB_STDOUT = "ok" } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut8, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 1" ($r.code -eq 1)
+Check "STATUS FAILED printed" ($r.out -match "STATUS: FAILED")
+Check "no STATUS OK anywhere" ($r.out -notmatch "STATUS: OK")
+$dir8 = Get-ChildItem -LiteralPath $envOut8 -Directory | Select-Object -First 1
+$runs8 = Import-Csv -LiteralPath (Join-Path $dir8.FullName "runs.csv")
+Check "both rows MEASUREMENT_INCOMPLETE" (@($runs8 | Where-Object { $_.status -eq "MEASUREMENT_INCOMPLETE" }).Count -eq 2)
+Check "no row claims OK" (@($runs8 | Where-Object { $_.status -eq "OK" }).Count -eq 0)
+Check "sampler column records SAMPLER_FAILED" (@($runs8 | Where-Object { $_.sampler -eq "SAMPLER_FAILED" }).Count -eq 2)
+Check "sampler errors logged" (Test-Path -LiteralPath (Join-Path $dir8.FullName "sampler-errors.log"))
+Check "summary defines MEASUREMENT_INCOMPLETE" ((Get-Content -LiteralPath (Join-Path $dir8.FullName "summary.md") -Raw) -match "MEASUREMENT_INCOMPLETE")
+
+Write-Host "== case 9: ru-RU (comma decimal) locale -> culture-invariant CSV =="
+$envOut9 = Join-Path $tmp "o9"
+$pwshExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$pleAbAbs = Join-Path $repo "scripts/ple-ab.ps1"
+function Q9([string]$x) { return "'" + ($x -replace "'", "''") + "'" }
+$inner = "& " + (Q9 $pleAbAbs) + " -Model " + (Q9 $model) + " -Bench " + (Q9 $stub) +
+         " -OutRoot " + (Q9 $envOut9) + " -Pairs 1 -Contexts 8192"
+$pre = "[cultureinfo]::CurrentCulture=[cultureinfo]::GetCultureInfo('ru-RU'); [cultureinfo]::CurrentUICulture=[cultureinfo]::GetCultureInfo('ru-RU'); "
+$savedRows = [Environment]::GetEnvironmentVariable("PLE_TEST_SAMPLE_ROWS")
+$savedArgs9 = [Environment]::GetEnvironmentVariable("STUB_ARGS_FILE")
+$savedOut9 = [Environment]::GetEnvironmentVariable("STUB_STDOUT")
+[Environment]::SetEnvironmentVariable("PLE_TEST_SAMPLE_ROWS", "1")
+[Environment]::SetEnvironmentVariable("STUB_ARGS_FILE", (Join-Path $tmp "args9.txt"))
+[Environment]::SetEnvironmentVariable("STUB_STDOUT", "ok")
+try {
+    $out9 = & $pwshExe -NoProfile -Command ($pre + $inner + "; exit `$LASTEXITCODE") 2>&1 | Out-String
+    $rc9 = $LASTEXITCODE
+} finally {
+    [Environment]::SetEnvironmentVariable("PLE_TEST_SAMPLE_ROWS", $savedRows)
+    [Environment]::SetEnvironmentVariable("STUB_ARGS_FILE", $savedArgs9)
+    [Environment]::SetEnvironmentVariable("STUB_STDOUT", $savedOut9)
+}
+Check "exit code 0 under ru-RU" ($rc9 -eq 0)
+$dir9 = Get-ChildItem -LiteralPath $envOut9 -Directory | Select-Object -First 1
+$runs9raw = Get-Content -LiteralPath (Join-Path $dir9.FullName "runs.csv") -Raw
+$runs9 = Import-Csv -LiteralPath (Join-Path $dir9.FullName "runs.csv")
+Check "runs.csv parses with full column count" ($runs9.Count -eq 2 -and $runs9[0].mode -eq "direct")
+Check "ttft-style numeric field uses a DOT (0.1, got '$($runs9[0].system_page_reads_per_sec_peak)')" ($runs9[0].system_page_reads_per_sec_peak -eq "0.1")
+Check "disk peak uses a DOT (1234.5, got '$($runs9[0].disk_read_bytes_per_sec_system_peak)')" ($runs9[0].disk_read_bytes_per_sec_system_peak -eq "1234.5")
+Check "ws peak formatted invariant (1234567.0)" ($runs9[0].process_working_set_bytes_peak -eq "1234567.0")
+# a comma-decimal would add an extra column: every data line must have exactly 22 commas
+$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 23) })
+Check "every runs.csv line has exactly 23 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
+$samples9 = Get-Content -LiteralPath (Join-Path $dir9.FullName "c8192-p1-direct.samples.csv") -Raw
+Check "samples CSV keeps dot decimals (0.123, 1234.5)" ($samples9 -match "0\.123" -and $samples9 -match "1234\.5")
+# 13 fields per sample line; a comma-decimal would make 14
+$badS9 = @((Get-Content -LiteralPath (Join-Path $dir9.FullName "c8192-p1-direct.samples.csv")) | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 13) })
+Check "every sample line has exactly 13 fields (got $($badS9.Count) bad)" ($badS9.Count -eq 0)
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Write-Host ""

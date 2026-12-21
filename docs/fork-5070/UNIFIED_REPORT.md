@@ -17,12 +17,12 @@
 
 ## 3. PLE IQ4_NL Direct vs RAM (A/B)
 - **Режимы:** оба SUPPORTED текущей сборкой (CONFIRMED: `--ple-io` enum direct/ram, default direct, `src/models/qwen4exp/cli/options.cpp:78`).
-- **Скелет:** `scripts/ple-ab.ps1` (переписан, тесты **35/35 PASS**) — строго последовательные сбалансированные пары direct↔RAM (чёт/нечет), ОДИНАКОВЫЕ параметры в обеих ветвях, свежий процесс на прогон, метрики с единицами и словарём источников (`runs.csv` + `summary.md` + `metric-probe.txt`: `disk_read_bytes_per_sec`, `ram_working_set_bytes`, …; недоступные счётчики — `UNAVAILABLE`, не 0), парсинг TTFT/prefill/decode, guard BLOCKED без модели, никакой чистки кэшей. **Источник PLE не трогается — только runtime-флаги.**
+- **Скелет:** `scripts/ple-ab.ps1` (переписан + review-фиксы, тесты **64/64 PASS**) — сбалансированные пары direct↔RAM на КАЖДЫЙ контекст, параметры из Swift-пресета (`--kv int8 --drafter dflash2 --spec 8`, неявных дефолтов нет), контексты по умолчанию 8192/32768/65536 (≤ max-context пресета), свежий процесс на прогон, метрики с единицами и словарём источников (`runs.csv` + `summary.md` + `metric-probe.txt`; недоступные счётчики — `UNAVAILABLE`, не 0), ошибка сэмплера = `MEASUREMENT_INCOMPLETE` (никогда `OK`) и exit 1, CSV — InvariantCulture при любой локали, guard BLOCKED без модели, никакой чистки кэшей. **Источник PLE не трогается — только runtime-флаги.**
 - **Результаты:** **BLOCKED** — фиктивные цифры запрещены; протокол §0 обязателен.
 
 ## 4. Expert usage profiling
 - **Механизмы CONFIRMED (source):** SwapRanker (`tier_rank.hpp`: usage-спан, пороги 1.5/once_bar/promote 10.0, `--adapt-decay/-every/-swaps`), R4-кэш (`expert_cache.cpp`), отчёт `cli/report.cpp` (hits, overlap, blobs, CPU pool, adaptive tier, tiers GiB/exchanges, PCIe distinct-experts share, rings, sfx), профиль `.prof` (формат: header 5×u32 LE = version/40/256/slots/n_ranked + пары u16; **проверен парсером на реальном `data/profiles/qwen4exp-40x256.prof` — 10240 пар**), `--expert-profile-save/-every` (атомарный tmp+rename, `serve/tier_profile.cpp`), load-as-prior (`load/model.cpp:96-106`), routing dump (`i32 layer, i32 k, k×i32 ids, k×f32 weights`, `engine_local.cpp:21-54`), `--stats/--trace-dir`.
-- **Сбор:** `scripts/collect-expert-trace.ps1` (переписан, mock-тесты **37/37 PASS**) — 10 фиксированных workload'ов `w01…w10`, `--max-running 1`, только подтверждённые флаги (`data/flags.toml`); единый `-Port`/BaseUrl для readiness и запросов; exit 0/1/2/3; PID сервера записывается, готовность ждётся ping-триггерами для `.prof`, чужие процессы не трогаются.
+- **Сбор:** `scripts/collect-expert-trace.ps1` (переписан + review-фиксы, mock-тесты **64/64 PASS**) — 10 workload'ов `w01…w10`; ВСЕ параметры Swift-пресета передаются serve явно (`--gpu/--kv/--max-context/--drafter/--spec/--ple-io/--vision/--max-running/--port`); `.prof` обязан обновиться не раньше начала последнего workload (ping-триггеры, иначе exit 1); w08 требует реальный `tool_call` (имя + валидный JSON; текст = FAIL); только подтверждённые флаги (`data/flags.toml`); единый `-Port`/BaseUrl; exit 0/1/2/3; PID записывается, чужие процессы не трогаются.
 - **Анализ:** `tools/analyze_expert_profile.py` (переписан): валидация .prof по нативному ридеру (version/nl/ne/`n_ranked≤slots`/длины/дубли/хвостовая таблица), строгий парсер routing.bin (диапазоны layer/k/id, конечность весов, обрезки с индексом записи), compare с effective-`n=min(k,lenA,lenB)`; тесты **30/30 PASS** + нативный round-trip **7/7 PASS** (байтовый паритет с C++-писателем из verbatim-извлечения `expert_cache.cpp`; генер, шипped-файлы принимаются нативным ридером).
 - **Статус traces:** BLOCKED (модель); анализ — NOT RUN.
 
@@ -42,10 +42,24 @@
 - **CUDA/SM120 (P1–P2):** влияние Unknown до ncu; риск высокий (tcgen05-обход уже в дереве — `expert_tile.cuh:67`).
 - **Правила:** KEEP/REVERT по данным, каждый шаг в `OPTIMIZATION_LOG.md`; регрессии — явно, не в средних.
 
+## 9б. Review-ремонт коммита `d17d184` (2026-12-21, коммит `Fix PLE sampling and Swift expert trace validation`)
+
+Восемь замечаний code review закрыты, на каждое — регрессионный mock-тест:
+1. сэмплер: CSV-заголовок передаётся в job явно; ошибки job и валидность CSV проверяются;
+2. trace: все параметры Swift-пресета на командной строке serve (явно, без дефолтов);
+3. `.prof` перезаписан после последнего workload (stale-файл = exit 1);
+4. w08: реальный `tool_call` + имя `get_file_info` + валидный JSON (текст/wrong name/bad args = FAIL);
+5. bench: `--pool-affinity p-cores` (валидно по `data/flags.toml:384`), метка B4 `spec-off`;
+6. ple-ab: параметры из пресета (dflash2/int8/spec 8) + контексты 8192/32768/65536;
+7. ошибка сэмплера = `MEASUREMENT_INCOMPLETE`, никогда `OK`, exit 1;
+8. CSV: InvariantCulture-числа и экранирование полей (тест под ru-RU).
+
+**NOT RUN:** `test-bench-bat.bat`/`env-inventory`/`check-5070` рантайм (нет cmd.exe), Windows PowerShell 5.1 (тесты под pwsh 7.4.6), нативные C++-тесты (нужен nvcc), все GPU-прогоны — USER HARDWARE TEST REQUIRED.
+
 ## 9а. Tooling-ремонт (2026-12-21, локальный коммит, без push)
 
 - **Исправлено:** STQ-следы в `bench-5070.{bat,sh}`/пресете (идентичность = только Swift из пресета); `%*` label-leak в BAT; валидные Windows-счётчики и единицы в `ple-ab.ps1`; единый BaseUrl + честный HTTP + 10 workload'ов + политика завершения в `collect-expert-trace.ps1`; валидация форматов в анализаторе; `verify-model`/`env-inventory`/`check-5070` — явные коды и статусы; пресет — валидный v2-конфиг, путь `../models/…`.
-- **Тесты (без GPU):** `test-bench-sh.sh` 21/21, `test-ple-ab.ps1` 35/35, `test-trace.ps1` 37/37, `test-ps1-syntax.ps1` 19/19, анализатор unittest 30/30, нативный round-trip 7/7, shellcheck чист, `bash -n` чист, пресет проходит `serve/config.py`.
+- **Тесты (без GPU), после review-ремонта:** `test-bench-sh.sh` **27/27**, `test-ple-ab.ps1` **64/64**, `test-trace.ps1` **64/64**, `test-ps1-syntax.ps1` **19/19**, анализатор unittest **30/30**, нативный round-trip **7/7**, shellcheck чист, `bash -n` чист, пресет проходит `serve/config.py` — **все PASS**.
 - **NOT RUN (нет cmd.exe/GPU в песочнице):** `test-bench-bat.bat` (выполнить на ПК), все реальные прогоны, сборка CUDA, native C++ тесты `expert_profile_save_test` (нужен nvcc).
 - **Запрещённое не тронуто:** `src/`, `cmake/`, ядра, загрузка, кэш, SwapRanker, PLE reader, dispatch, веса.
 

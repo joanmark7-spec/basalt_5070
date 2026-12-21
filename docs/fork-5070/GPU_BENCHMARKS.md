@@ -20,9 +20,9 @@
 | 4 | Preflight железа | `scripts\check-5070.bat` | NOT RUN (ПК) |
 | 5 | CPU-верификация (если трогали CPU-части) | `scripts\verify-cpu.sh` (или cmake tools/cpu-verify на Windows) | PASS в песочнице (13/13, 12/12) |
 | 6 | Baseline-матрица (opорная точка вендора + варианты) | `scripts\bench-5070.bat` (идентичность модели — из `presets\qwen4-5070.json`; `PACK=` — только если файл лежит не в `models\`) | NOT RUN |
-| 7 | **PLE A/B (Stage 2)** | `scripts\ple-ab.ps1 -Model ...` | NOT RUN (скрипт переписан + тесты 35/35 mock) |
+| 7 | **PLE A/B (Stage 2)** | `scripts\ple-ab.ps1 -Model ...` (контексты по умолчанию 8192/32768/65536 из пресета) | NOT RUN (скрипт + review-фиксы, тесты 64/64 mock) |
 | 8 | Контексты 4K/16K/32K/64K/96K/128K | та же матрица с разным `--max-context`; только реально сгенерированные | NOT RUN |
-| 9 | Expert traces (Stage 3) | `scripts\collect-expert-trace.ps1 -Model ...` | NOT RUN (скрипт переписан + mock-тесты 37/37) |
+| 9 | Expert traces (Stage 3) | `scripts\collect-expert-trace.ps1 -Model ...` (все флаги пресета явно; .prof обновляется после последнего workload; w08 — реальный tool_call) | NOT RUN (скрипт + review-фиксы, mock-тесты 64/64) |
 | 10 | Качество | `bin\basalt-bench --quality ...` → диапазон §0 | NOT RUN |
 | 11 | Behavioral набор (10 задач §8.5 спецификации) | фиксированные промпты через Claude Code/HTTP; оценка: корректность, tool selection/args, completion | NOT RUN |
 
@@ -31,7 +31,7 @@
 Опорная точка (HF): `bin\basalt-bench --model models\Swift-Qwen4-35B-A3B-NVFP4.basalt --kv int8 --ple-io ram`
 (и ветвь `--ple-io direct` — см. Stage 2). Варианты драфтера (Stage 5 P3): `--spec 0` / MTP / DFlash2 — после проверки фактическими флагами `--help`.
 
-Метрики на каждый прогон: TTFT, prefill tok/s, decode tok/s, inter-token latency, accept rate / mean accepted, VRAM peak, RAM peak/commit, hard page faults, SSD read, загрузка модели, PLE read_us (встроенные статистики), `R4 expert-cache hits`, exit-код. Источник: raw-лог + `results.csv` из `ple-ab.ps1` + `--stats`-блок (парсер: `tools/analyze_expert_profile.py report`).
+Метрики на каждый прогон: TTFT, prefill tok/s, decode tok/s, inter-token latency, accept rate / mean accepted, VRAM peak, RAM peak/commit, hard page faults, SSD read, загрузка модели, PLE read_us (встроенные статистики), `R4 expert-cache hits`, exit-код. Источник: raw-лог + `runs.csv` из `ple-ab.ps1` + `--stats`-блок (парсер: `tools/analyze_expert_profile.py report`).
 
 ## 3. Раскладка результатов (создаётся на ПК)
 
@@ -52,11 +52,12 @@ bench-results/
 
 Все перечисленные скрипты переписаны в рамках tooling-ремонта; проверено **в песочнице без GPU**:
 
-- `bench-5070.{bat,sh}` + `presets/qwen4-5070.json` — STQ убран, идентичность = только Swift из пресета; `PACK` — явный override; тесты: `test-bench-sh.sh` **21/21 PASS**, shellcheck чист; `.bat`-аналог `test-bench-bat.bat` **NOT RUN (нет cmd.exe в песочнице)** — выполнить на ПК.
-- `ple-ab.ps1` — валидные счётчики Windows, метрики с единицами, сбалансированные пары, уникальные каталоги; тесты **35/35 PASS** (mock-движок).
-- `collect-expert-trace.ps1` — единый BaseUrl/порт, честная обработка HTTP-ошибок, 10 фиксированных workload'ов, graceful-shutdown политика; тесты **37/37 PASS** (mock-HTTP-сервер, включая 400/500/bad-JSON/timeout/early-exit/занятый порт).
+- `bench-5070.{bat,sh}` + `presets/qwen4-5070.json` — STQ убран, идентичность = только Swift из пресета; `PACK` — явный override; review: `--pool-affinity p-cores` (валидное значение `data/flags.toml:384`, было невалидное `pcores`), метка B4 `spec-off`; тесты: `test-bench-sh.sh` **27/27 PASS**, shellcheck чист; `.bat`-аналог `test-bench-bat.bat` **NOT RUN (нет cmd.exe в песочнице)** — выполнить на ПК.
+- `ple-ab.ps1` — валидные счётчики Windows, метрики с единицами, сбалансированные пары, уникальные каталоги; review: CSV-заголовок передаётся в job сэмплера, ошибки job → статус `MEASUREMENT_INCOMPLETE` (никогда `OK`, exit 1), параметры из Swift-пресета (`--kv int8 --drafter dflash2 --spec 8`), контексты 8192/32768/65536, числа CSV — InvariantCulture при любой локали; тесты **64/64 PASS** (mock-движок, вкл. ru-RU и форс-ошибку сэмплера).
+- `collect-expert-trace.ps1` — единый BaseUrl/порт, честная обработка HTTP-ошибок, 10 фиксированных workload'ов, graceful-shutdown политика; review: ВСЕ параметры пресета serve явно (`--gpu/--kv/--max-context/--drafter/--spec/--ple-io/--vision/--max-running/--port`), `.prof` перезаписан не раньше начала последнего workload (иначе exit 1), w08 требует реальный `tool_call` с именем `get_file_info` и валидным JSON (текст/wrong name/bad args = FAIL); тесты **64/64 PASS** (mock-HTTP: 400/500/bad-JSON/timeout/early-exit/занятый порт/устаревший профиль/tool-call дефекты).
 - `verify-model.ps1` — EXISTS/размер/SHA без выдуманных PASS; `env-inventory.bat`, `check-5070.bat` — явные FOUND/NOT FOUND; `test-ps1-syntax.ps1` **19/19 PASS** (AST-парс всех .ps1 + smoke verify-model).
 - `tools/analyze_expert_profile.py` — валидация .prof по нативному ридеру, строгий парсер routing.bin, compare с effective-K; **30/30 unittest PASS** + нативный round-trip **7/7 PASS** (g++-харнесс из верbatim-извлечения `expert_cache.cpp`: байтовый паритет писателя, приём Python-профилей нативным ридером, отказ от битых файлов).
+- **Review-ремонт (8 замечаний code review коммита `d17d184`) закрыт коммитом `Fix PLE sampling and Swift expert trace validation`:** на каждый пункт — регрессионный mock-тест; **все доступные тесты PASS** (`test-bench-sh` 27/27, `test-ple-ab` 64/64, `test-trace` 64/64, `test-ps1-syntax` 19/19, анализатор 30/30, нативный 7/7); `test-bench-bat.bat` и GPU-прогоны — NOT RUN (причины выше).
 
 **Всё ещё требуется ПК:** запуск `.bat` в cmd.exe, реальные прогоны B1–B7/PLE A/B/trace-сбора, сборка CUDA, `--quality`-ворота. Фиктивные результаты запрещены.
 

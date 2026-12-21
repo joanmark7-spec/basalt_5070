@@ -56,6 +56,9 @@ if not exist "%MOCK_INFO%" (call :BAD "stub recorded argv") else (
 )
 rem label tokens must never reach the engine (%* label-leak regression)
 findstr /i /c:"LABEL" /c:":run" "%MOCK_INFO%" >nul && (call :BAD "no label leaked") || (call :OK "no label leaked")
+rem review fixes: valid --pool-affinity value and B4 label
+findstr /x /c:"p-cores" "%MOCK_INFO%" >nul && (call :OK "p-cores value passed") || (call :BAD "p-cores value passed")
+findstr /x /c:"pcores" "%MOCK_INFO%" >nul && (call :BAD "invalid pcores absent") || (call :OK "invalid pcores absent")
 rem the raw log records the selected model
 findstr /c:"Swift pack copy.basalt" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nul && (call :OK "raw log records model") || (call :BAD "raw log records model")
 

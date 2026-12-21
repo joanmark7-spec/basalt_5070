@@ -88,12 +88,12 @@ run() {
 run "B1 dflash2 kv-int8 direct"  --kv int8  --ple-io direct --drafter dflash2
 run "B2 mtp kv-int8 direct"      --kv int8  --ple-io direct --drafter mtp
 run "B3 dflash2 kv-nvfp4 direct" --kv nvfp4 --ple-io direct --drafter dflash2
-run "B4 no-drafter"              --kv int8  --ple-io direct --spec 0
+run "B4 spec-off"                --kv int8  --ple-io direct --spec 0
 run "B5 B1 + ple-io ram"         --kv int8  --ple-io ram    --drafter dflash2
 for n in 5 8 10 13; do
   run "B6 pool-workers $n" --kv int8 --ple-io direct --drafter dflash2 --pool-workers "$n"
 done
-run "B7 pool-affinity pcores" --kv int8 --ple-io direct --drafter dflash2 --pool-affinity pcores
+run "B7 pool-affinity p-cores" --kv int8 --ple-io direct --drafter dflash2 --pool-affinity p-cores
 
 echo >> "$OUT"
 if [ "$FAILURES" -eq 0 ]; then

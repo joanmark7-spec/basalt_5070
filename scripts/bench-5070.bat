@@ -71,13 +71,13 @@ echo model: "%MODEL_PATH%"  (%MODEL_MODE%)>> "%OUT%"
 call :run "B1 dflash2 kv-int8 direct" --kv int8 --ple-io direct --drafter dflash2
 call :run "B2 mtp kv-int8 direct" --kv int8 --ple-io direct --drafter mtp
 call :run "B3 dflash2 kv-nvfp4 direct" --kv nvfp4 --ple-io direct --drafter dflash2
-call :run "B4 no-drafter" --kv int8 --ple-io direct --spec 0
+call :run "B4 spec-off" --kv int8 --ple-io direct --spec 0
 call :run "B5 B1 + ple-io ram" --kv int8 --ple-io ram --drafter dflash2
 call :run "B6 pool-workers 5" --kv int8 --ple-io direct --drafter dflash2 --pool-workers 5
 call :run "B6 pool-workers 8" --kv int8 --ple-io direct --drafter dflash2 --pool-workers 8
 call :run "B6 pool-workers 10" --kv int8 --ple-io direct --drafter dflash2 --pool-workers 10
 call :run "B6 pool-workers 13" --kv int8 --ple-io direct --drafter dflash2 --pool-workers 13
-call :run "B7 pool-affinity pcores" --kv int8 --ple-io direct --drafter dflash2 --pool-affinity pcores
+call :run "B7 pool-affinity p-cores" --kv int8 --ple-io direct --drafter dflash2 --pool-affinity p-cores
 
 echo.>> "%OUT%"
 if not "%FAILURES%"=="0" goto :done_fail

@@ -1,15 +1,24 @@
-# scripts/ple-ab.ps1 - Stage 2: PLE IQ4_NL Direct vs RAM A/B harness (repaired 2026-12-21).
+# scripts/ple-ab.ps1 - Stage 2: PLE IQ4_NL Direct vs RAM A/B harness (review fixes 2026-12-21).
 #
 # Design rules (docs/fork-5070/GPU_BENCHMARKS.md is the protocol):
-#   * Balanced PAIRED ordering: pair1 direct->ram, pair2 ram->direct, pair3 direct->ram, ...
+#   * Balanced PAIRED ordering PER CONTEXT: pair1 direct->ram, pair2 ram->direct, ...
 #     so Windows file-cache warming cannot systematically favour the second mode.
 #   * Every run is a FRESH bench process. Labels say "first-run"/"repeat-run"; this script NEVER
 #     claims a cold OS file cache (that state is not established here) and never clears caches.
-#   * Identical parameters within a pair: model, context, max-new, spec, seed, kv; only --ple-io differs.
+#   * Parameters come from the Swift preset (single source): --kv, --drafter (Swift: dflash2),
+#     --spec, model identity; nothing falls back to an implicit engine default. Contexts default
+#     to short + long points (8192, 32768, 65536) and each is capped by the preset's max-context.
 #   * Unique experiment directory: raw stdout, raw stderr, exact command, per-run engine logs
 #     (--logs), sample CSVs, runs.csv, summary.md. Nothing is overwritten.
 #   * Metrics: UNAVAILABLE (counter missing) and NOT_PARSED (text absent) and 0 (real zero) are
 #     three distinct values. Failed runs never become zeros. Nonzero exit if any required run fails.
+#   * Sampler contract: the CSV header is passed INTO the job (jobs see no caller variables), the
+#     job's errors and the CSV's header/data rows are verified, and any sampler problem makes the
+#     run MEASUREMENT_INCOMPLETE - never OK - and fails the experiment (exit 1).
+#   * CSV serialization is culture-invariant: every number is formatted with InvariantCulture and
+#     every field is RFC4180-escaped, so a non-English Windows locale cannot corrupt columns.
+#   * Test hook: PLE_TEST_SAMPLER_FAIL=1 makes the sampler job throw right after the header
+#     (regression tests for MEASUREMENT_INCOMPLETE; never set it for real measurements).
 #
 # Metric dictionary (source / unit / scope / interval / limits):
 #   process_working_set_bytes     Win32_Process.WorkingSetSize summed over the bench process tree
@@ -30,17 +39,19 @@
 #                                / bytes per second / SYSTEM-WIDE (NOT basalt-specific) / 1 s /
 #                                rate counter, cooked value; localized names -> UNAVAILABLE
 #   gpu_mem_used_mib, gpu_util_percent  nvidia-smi query / MiB, percent / GPU 0 / 1 s / needs nvidia-smi
-#   ttft_ms, prefill_tps, decode_tps     parsed from bench stdout (regex best-effort) /
+#   ttft_ms, prefill_tps, decode_tps     parsed from bench stdout (regex best-effort, invariant) /
 #                                ms, tok/s, tok/s / per run / NOT_PARSED when the output lacks them
 param(
     [string]$Model = "",            # empty = take presets/qwen4-5070.json models[0].model (single source)
     [string]$Bench = "bin\basalt-bench.exe",
     [string]$Preset = "presets\qwen4-5070.json",
     [string]$OutRoot = "bench-results\ple-ab",
-    [int]$Context = 8192,
+    [int[]]$Contexts = @(8192, 32768, 65536),  # short + LONG contexts; each capped by preset max-context
     [int]$MaxNew = 512,
-    [int]$Pairs = 4,                # each pair runs both modes once -> 2*Pairs runs
-    [int]$Spec = 8,
+    [int]$Pairs = 4,                # each pair runs both modes once -> 2*Pairs runs PER CONTEXT
+    [string]$Kv = "",               # empty = preset models[0].kv      (Swift preset: int8)
+    [string]$Drafter = "",          # empty = preset models[0].drafter (Swift preset: dflash2)
+    [int]$Spec = -1,                # -1 = preset models[0].spec       (Swift preset: 8)
     [int]$Seed = 1,                 # fixed seed: identical sampled fixtures in both branches (0 = omit)
     [string[]]$ExtraBenchArgs = @()
 )
@@ -49,22 +60,36 @@ $ErrorActionPreference = "Continue"
 if ($PSScriptRoot) { Set-Location (Split-Path -Parent $PSScriptRoot) }
 $script:MetricProbe = @{}
 
-function Resolve-DefaultModel([string]$presetPath) {
+function Read-SwiftPreset([string]$presetPath) {
+    # The preset is the single source of the A/B parameters. Every required field must be
+    # present: a missing key is a setup failure, never a silent engine default.
     if (-not (Test-Path -LiteralPath $presetPath)) { throw "preset not found: $presetPath" }
     $text = Get-Content -LiteralPath $presetPath -Raw -Encoding UTF8
     $text = ($text -split "`n" | ForEach-Object { if ($_ -match '^\s*//') { '' } else { $_ } }) -join "`n"
     $j = $text | ConvertFrom-Json
-    $m = $j.models[0].model
-    if (-not $m) { throw "preset $presetPath has models[0].model" }
+    $m0 = $j.models[0]
+    if (-not $m0) { throw "preset $presetPath has models[0]" }
+    foreach ($f in @("model", "kv", "drafter", "spec", "max-context")) {
+        $v = $m0.$f
+        if (-not $v -and $v -ne 0) { throw "preset $presetPath has models[0].$f" }
+    }
     $base = Split-Path -Parent (Resolve-Path -LiteralPath $presetPath)
-    return [IO.Path]::GetFullPath((Join-Path $base $m))
+    return @{
+        model      = [IO.Path]::GetFullPath((Join-Path $base $m0.model))
+        kv         = "$($m0.kv)"
+        drafter    = "$($m0.drafter)"
+        spec       = [int]$m0.spec
+        maxContext = [int]$m0.'max-context'
+    }
 }
 
 # ---- setup guards (exit 2) ---------------------------------------------------
-if (-not $Model) {
-    try { $Model = Resolve-DefaultModel $Preset }
-    catch { Write-Host "STATUS: SETUP FAILED - $($_.Exception.Message)"; exit 2 }
-}
+try { $PresetCfg = Read-SwiftPreset $Preset }
+catch { Write-Host "STATUS: SETUP FAILED - $($_.Exception.Message)"; exit 2 }
+if (-not $Model) { $Model = $PresetCfg.model }
+if (-not $Kv) { $Kv = $PresetCfg.kv }
+if (-not $Drafter) { $Drafter = $PresetCfg.drafter }
+if ($Spec -lt 0) { $Spec = $PresetCfg.spec }
 $Model = [IO.Path]::GetFullPath($Model)
 if (-not (Test-Path -LiteralPath $Model)) {
     Write-Host "STATUS: BLOCKED - model not found: $Model (identity from preset $Preset; USER VERIFICATION PENDING until scripts\verify-model.ps1 passes)"
@@ -73,6 +98,14 @@ if (-not (Test-Path -LiteralPath $Model)) {
 if (-not (Test-Path -LiteralPath $Bench)) {
     Write-Host "STATUS: BLOCKED - bench binary not found: $Bench (build first: cmake --workflow --preset qwen4-5070)"
     exit 2
+}
+if (-not $Contexts -or $Contexts.Count -eq 0) { $Contexts = @(8192) }
+foreach ($c in $Contexts) {
+    if ($c -le 0) { Write-Host "STATUS: SETUP FAILED - context $c is not positive"; exit 2 }
+    if ($c -gt $PresetCfg.maxContext) {
+        Write-Host "STATUS: SETUP FAILED - context $c exceeds preset max-context $($PresetCfg.maxContext) ($Preset); raise it in the preset first"
+        exit 2
+    }
 }
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -100,16 +133,42 @@ $MetricProbe = @{
 }
 $MetricProbe.GetEnumerator() | ForEach-Object { "metric-probe: $($_.Key) = $($_.Value)" } | Out-File -Encoding utf8 (Join-Path $runRoot "metric-probe.txt")
 
+# ---- culture-invariant CSV helpers ------------------------------------------
+$script:Inv = [Globalization.CultureInfo]::InvariantCulture
+function Csv-Escape([string]$s) {
+    if ($null -eq $s) { return "" }
+    if ($s -match '[",\r\n]') { return '"' + ($s -replace '"', '""') + '"' }
+    return $s
+}
+function Parse-InvNum([string]$v) {
+    try { return [double]::Parse($v, [Globalization.CultureInfo]::InvariantCulture) } catch { }
+    try { return [double]::Parse($v, [Globalization.CultureInfo]::CurrentCulture) } catch { return $null }
+}
+function Format-Inv([double]$v, [string]$fmt) { return $v.ToString($fmt, [Globalization.CultureInfo]::InvariantCulture) }
+
 # ---- sampler -----------------------------------------------------------------
 $SampleHeader = "timestamp,run_tag,mode,process_count,process_working_set_bytes,process_private_bytes,process_page_faults_total,system_commit_used_bytes,system_available_ram_bytes,system_page_reads_per_sec,disk_read_bytes_per_sec_system,gpu_mem_used_mib,gpu_util_percent"
 
-function Start-RunSampler([string]$RootPid, [string]$CsvPath, [string]$Tag, [string]$Mode) {
+function Start-RunSampler([string]$RootPid, [string]$CsvPath, [string]$Tag, [string]$Mode, [string]$Header) {
     $probePageReads = $script:HasPageReads; $probePagesInput = $script:HasPagesInput
     $probeDiskTotal = $script:HasDiskTotal; $probeDiskAny = $script:HasDiskAny
     $probeNvidia = $script:HasNvidia
+    # $Header is passed explicitly: a Start-Job runs in its own process and sees NO caller
+    # variables - reading $SampleHeader inside the job would write an empty header line.
     Start-Job -ScriptBlock {
-        param($RootPid, $CsvPath, $Tag, $Mode, $pPageReads, $pPagesInput, $pDiskTotal, $pDiskAny, $pNvidia)
-        $SampleHeader | Out-File -Encoding ascii $CsvPath
+        param($RootPid, $CsvPath, $Tag, $Mode, $Header, $pPageReads, $pPagesInput, $pDiskTotal, $pDiskAny, $pNvidia)
+        $Header | Out-File -Encoding ascii $CsvPath
+        if ($env:PLE_TEST_SAMPLER_FAIL) { throw "forced sampler failure (PLE_TEST_SAMPLER_FAIL test hook)" }
+        if ($env:PLE_TEST_SAMPLE_ROWS) {
+            # test hook: synthetic rows with real numbers so culture-invariant CSV formatting is
+            # exercised without Windows counters (regression test for locale-safe serialization)
+            for ($k = 0; $k -lt 3; $k++) {
+                $ts2 = (Get-Date).ToString("o")
+                "$ts2,$Tag,$Mode,1,1234567,7654321,1000,999999,888888,0.123,1234.5,512,37" | Out-File -Append -Encoding ascii $CsvPath
+                Start-Sleep -Seconds 1
+            }
+            return
+        }
         $U = "UNAVAILABLE"
         $pfPrev = $null
         $deadline = (Get-Date).AddHours(3)
@@ -147,17 +206,18 @@ function Start-RunSampler([string]$RootPid, [string]$CsvPath, [string]$Tag, [str
                 $commit = "$(([int64]$os.TotalVirtualMemorySize - [int64]$os.FreeVirtualMemory) * 1024)"
                 $avail = "$([int64]$os.FreePhysicalMemory * 1024)"
             } catch { }
-            # hard-fault proxy + disk (English Get-Counter; documented fallbacks; else UNAVAILABLE)
+            # hard-fault proxy + disk (English Get-Counter; documented fallbacks; else UNAVAILABLE).
+            # Doubles are formatted with InvariantCulture: a comma-decimal locale must not break CSV.
             $pageReads = $U
-            if ($pPageReads) { try { $c = (Get-Counter -Counter '\Memory\Page Reads/sec' -ErrorAction Stop).CounterSamples[0]; $pageReads = "$([math]::Round($c.CookedValue,3))" } catch { } }
-            elseif ($pPagesInput) { try { $c = (Get-Counter -Counter '\Memory\Pages Input/sec' -ErrorAction Stop).CounterSamples[0]; $pageReads = "$([math]::Round($c.CookedValue,3))" } catch { } }
+            if ($pPageReads) { try { $c = (Get-Counter -Counter '\Memory\Page Reads/sec' -ErrorAction Stop).CounterSamples[0]; $pageReads = ([math]::Round($c.CookedValue, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) } catch { } }
+            elseif ($pPagesInput) { try { $c = (Get-Counter -Counter '\Memory\Pages Input/sec' -ErrorAction Stop).CounterSamples[0]; $pageReads = ([math]::Round($c.CookedValue, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) } catch { } }
             $disk = $U
-            if ($pDiskTotal) { try { $c = (Get-Counter -Counter '\PhysicalDisk(_Total)\Bytes Read/sec' -ErrorAction Stop).CounterSamples[0]; $disk = "$([math]::Round($c.CookedValue,1))" } catch { } }
+            if ($pDiskTotal) { try { $c = (Get-Counter -Counter '\PhysicalDisk(_Total)\Bytes Read/sec' -ErrorAction Stop).CounterSamples[0]; $disk = ([math]::Round($c.CookedValue, 1)).ToString([Globalization.CultureInfo]::InvariantCulture) } catch { } }
             elseif ($pDiskAny) {
                 try {
                     $s = (Get-Counter -Counter '\PhysicalDisk(*)\Bytes Read/sec' -ErrorAction Stop).CounterSamples |
                          Where-Object { $_.InstanceName -ne '_total' } | ForEach-Object { $_.CookedValue }
-                    if ($null -ne $s) { $disk = "$([math]::Round(($s | Measure-Object -Sum).Sum,1))" }
+                    if ($null -ne $s) { $disk = ([math]::Round(($s | Measure-Object -Sum).Sum, 1)).ToString([Globalization.CultureInfo]::InvariantCulture) }
                 } catch { }
             }
             $gm = $U; $gu = $U
@@ -170,7 +230,7 @@ function Start-RunSampler([string]$RootPid, [string]$CsvPath, [string]$Tag, [str
             "$ts,$Tag,$Mode,$cnt,$ws,$priv,$pf,$commit,$avail,$pageReads,$disk,$gm,$gu" | Out-File -Append -Encoding ascii $CsvPath
             Start-Sleep -Seconds 1
         }
-    } -ArgumentList $RootPid, $CsvPath, $Tag, $Mode, $probePageReads, $probePagesInput, $probeDiskTotal, $probeDiskAny, $probeNvidia
+    } -ArgumentList $RootPid, $CsvPath, $Tag, $Mode, $Header, $probePageReads, $probePagesInput, $probeDiskTotal, $probeDiskAny, $probeNvidia
 }
 
 function Get-NumericPeak([string]$csvPath, [string]$col) {
@@ -178,30 +238,30 @@ function Get-NumericPeak([string]$csvPath, [string]$col) {
     $vals = @()
     Import-Csv -LiteralPath $csvPath | ForEach-Object {
         $v = $_.$col
-        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { try { $vals += [double]$v } catch { } }
+        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { $x = Parse-InvNum $v; if ($null -ne $x) { $vals += $x } }
     }
     if ($vals.Count -eq 0) { return "UNAVAILABLE" }
-    return ("{0:F1}" -f ($vals | Measure-Object -Maximum).Maximum)
+    return Format-Inv (($vals | Measure-Object -Maximum).Maximum) "F1"
 }
 function Get-NumericMin([string]$csvPath, [string]$col) {
     if (-not (Test-Path -LiteralPath $csvPath)) { return "UNAVAILABLE" }
     $vals = @()
     Import-Csv -LiteralPath $csvPath | ForEach-Object {
         $v = $_.$col
-        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { try { $vals += [double]$v } catch { } }
+        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { $x = Parse-InvNum $v; if ($null -ne $x) { $vals += $x } }
     }
     if ($vals.Count -eq 0) { return "UNAVAILABLE" }
-    return ("{0:F1}" -f ($vals | Measure-Object -Minimum).Minimum)
+    return Format-Inv (($vals | Measure-Object -Minimum).Minimum) "F1"
 }
 function Get-CounterDelta([string]$csvPath, [string]$col) {
     if (-not (Test-Path -LiteralPath $csvPath)) { return "UNAVAILABLE" }
     $vals = @()
     Import-Csv -LiteralPath $csvPath | ForEach-Object {
         $v = $_.$col
-        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { try { $vals += [double]$v } catch { } }
+        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { $x = Parse-InvNum $v; if ($null -ne $x) { $vals += $x } }
     }
     if ($vals.Count -lt 2) { return "UNAVAILABLE" }
-    return ("{0:F0}" -f ($vals[-1] - $vals[0]))
+    return Format-Inv ($vals[-1] - $vals[0]) "F0"
 }
 function Parse-BenchText([string]$path) {
     $ttft = "NOT_PARSED"; $pf = "NOT_PARSED"; $dc = "NOT_PARSED"
@@ -220,9 +280,9 @@ $script:Failures = 0
 $script:Rows = New-Object System.Collections.Generic.List[string]
 $runIndex = 0
 
-function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode) {
+function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode, [int]$ctx) {
     $script:runIndex++
-    $tag = "p{0}-{1}" -f $pair, $mode
+    $tag = "c{0}-p{1}-{2}" -f $ctx, $pair, $mode
     $stdout = Join-Path $runRoot "$tag.stdout.log"
     $stderr = Join-Path $runRoot "$tag.stderr.log"
     $cmdFile = Join-Path $runRoot "$tag.command.txt"
@@ -230,8 +290,9 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode) {
     $logsDir = Join-Path $runRoot "logs\$tag"
     New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
-    $argList = @("--model", $Model, "--kv", "int8", "--ple-io", $mode,
-                 "--max-context", "$Context", "--max-new", "$MaxNew", "--spec", "$Spec")
+    # preset-driven parameters, passed explicitly (no implicit engine defaults)
+    $argList = @("--model", $Model, "--kv", $Kv, "--drafter", $Drafter, "--ple-io", $mode,
+                 "--max-context", "$ctx", "--max-new", "$MaxNew", "--spec", "$Spec")
     if ($Seed -gt 0) { $argList += @("--seed", "$Seed") }
     if ($ExtraBenchArgs) { $argList += $ExtraBenchArgs }
     $argList += @("--logs", $logsDir)
@@ -248,30 +309,53 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode) {
     Write-Host "--- $tag ($cacheState) ---"
     $proc = Start-Process -FilePath $Bench -ArgumentList $argLine `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
-    $sampler = Start-RunSampler -RootPid $proc.Id -CsvPath $samples -Tag $tag -Mode $mode
+    $sampler = Start-RunSampler -RootPid $proc.Id -CsvPath $samples -Tag $tag -Mode $mode -Header $SampleHeader
     $samplerOk = "OK"
     Wait-Process -Id $proc.Id -ErrorAction SilentlyContinue
     $exitCode = $proc.ExitCode
     if ($null -eq $exitCode) { try { $exitCode = (Get-Process -Id $proc.Id -ErrorAction Stop).ExitCode } catch { $exitCode = -1 } }
     Start-Sleep -Seconds 2   # let one more sample land
     if ($sampler) {
+        $jobErrors = @()
         Stop-Job $sampler -ErrorAction SilentlyContinue
-        $sout = Receive-Job $sampler -ErrorAction SilentlyContinue
+        $sout = Receive-Job $sampler -ErrorAction SilentlyContinue -ErrorVariable +jobErrors
         if ($sout) { $sout | Out-File -Append -Encoding utf8 (Join-Path $runRoot "sampler-errors.log") }
+        if ($jobErrors) {
+            $jobErrors | ForEach-Object { "$_" } | Out-File -Append -Encoding utf8 (Join-Path $runRoot "sampler-errors.log")
+            $samplerOk = "SAMPLER_FAILED"
+        }
         Remove-Job $sampler -Force -ErrorAction SilentlyContinue
-        if (-not (Test-Path -LiteralPath $samples)) { $samplerOk = "SAMPLER_FAILED" }
-    } else { $samplerOk = "SAMPLER_FAILED" }
+    } else {
+        $samplerOk = "SAMPLER_FAILED"
+    }
+    # the sampler's own output must be a real CSV: exact header + at least one data row
+    if ($samplerOk -eq "OK") {
+        if (-not (Test-Path -LiteralPath $samples)) {
+            $samplerOk = "SAMPLER_FAILED"
+        } else {
+            $firstLine = Get-Content -LiteralPath $samples -TotalCount 1
+            $lineCount = @(Get-Content -LiteralPath $samples).Count
+            if ($firstLine -ne $SampleHeader -or $lineCount -lt 2) {
+                "sampler CSV invalid: header match=$($firstLine -eq $SampleHeader) data rows=$([math]::Max($lineCount - 1, 0))" |
+                    Out-File -Append -Encoding utf8 (Join-Path $runRoot "sampler-errors.log")
+                $samplerOk = "SAMPLER_FAILED"
+            }
+        }
+    }
 
     $stdoutBytes = 0
     if (Test-Path -LiteralPath $stdout) { $stdoutBytes = (Get-Item -LiteralPath $stdout).Length }
+    # status precedence: real run failure > empty output > sampler/measurement problem > OK.
+    # A sampler failure is NEVER reported as OK (review: MEASUREMENT_INCOMPLETE).
     $status = "OK"
     if ($exitCode -ne 0) { $status = "FAILED_EXIT_$exitCode" }
     elseif ($stdoutBytes -eq 0) { $status = "FAILED_EMPTY_OUTPUT" }
+    elseif ($samplerOk -ne "OK") { $status = "MEASUREMENT_INCOMPLETE" }
     if ($status -ne "OK") { $script:Failures++ }
 
     $p = Parse-BenchText $stdout
-    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21}" -f `
-        $pair, $orderInPair, $mode, $tag, "fresh-process", $cacheState, $exitCode, $status, `
+    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22}" -f `
+        $pair, $orderInPair, $mode, $ctx, (Csv-Escape $tag), "fresh-process", (Csv-Escape $cacheState), $exitCode, (Csv-Escape $status), `
         $p[0], $p[1], $p[2], `
         (Get-NumericPeak $samples 'process_working_set_bytes'), `
         (Get-NumericPeak $samples 'process_private_bytes'), `
@@ -282,39 +366,45 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode) {
         (Get-NumericPeak $samples 'disk_read_bytes_per_sec_system'), `
         (Get-NumericPeak $samples 'gpu_mem_used_mib'), `
         (Get-NumericPeak $samples 'gpu_util_percent'), `
-        $samplerOk, $stdout)
+        (Csv-Escape $samplerOk), (Csv-Escape $stdout))
     $script:Rows.Add($row)
     Write-Host "    status=$status exit=$exitCode sampler=$samplerOk"
 }
 
-# ---- balanced paired experiment ---------------------------------------------
-# pair i odd  -> direct, ram ; pair i even -> ram, direct. Never concurrent.
-for ($pair = 1; $pair -le $Pairs; $pair++) {
-    $order = if ($pair % 2 -eq 1) { @("direct", "ram") } else { @("ram", "direct") }
-    for ($k = 0; $k -lt $order.Count; $k++) { Invoke-OneRun $pair ($k + 1) $order[$k] }
+# ---- balanced paired experiment (per context) --------------------------------
+# contexts outer, pair i odd -> direct,ram ; pair i even -> ram,direct. Never concurrent.
+foreach ($ctx in $Contexts) {
+    for ($pair = 1; $pair -le $Pairs; $pair++) {
+        $order = if ($pair % 2 -eq 1) { @("direct", "ram") } else { @("ram", "direct") }
+        for ($k = 0; $k -lt $order.Count; $k++) { Invoke-OneRun $pair ($k + 1) $order[$k] $ctx }
+    }
 }
 
 # ---- outputs -----------------------------------------------------------------
 $runsCsv = Join-Path $runRoot "runs.csv"
-"pair,pair_order_in_pair,mode,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_tps,decode_tps,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
+"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_tps,decode_tps,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
     Out-File -Encoding ascii $runsCsv
 $script:Rows | ForEach-Object { $_ | Out-File -Append -Encoding ascii $runsCsv }
 
+$ctxList = ($Contexts -join ", ")
 $summary = Join-Path $runRoot "summary.md"
 @(
     "# PLE A/B experiment $stamp",
     "",
     "- model: ``$Model``",
-    "- preset: ``$Preset`` (identity source unless -Model given)",
+    "- preset: ``$Preset`` (single source of kv/drafter/spec/model; identity source unless -Model given)",
+    "- preset parameters passed explicitly: --kv $Kv --drafter $Drafter --spec $Spec (no implicit engine defaults)",
     "- bench: ``$Bench``",
-    "- parameters: --kv int8 --max-context $Context --max-new $MaxNew --spec $Spec --seed $Seed (identical in both modes; only --ple-io differs)",
-    "- ordering: balanced pairs (odd pairs direct->ram, even pairs ram->direct); one process at a time",
+    "- contexts: $ctxList (each <= preset max-context $($PresetCfg.maxContext)); --max-new $MaxNew --seed $Seed (identical in both modes; only --ple-io differs)",
+    "- ordering: balanced pairs PER CONTEXT (odd pairs direct->ram, even pairs ram->direct); one process at a time",
     "- process state: every run is a fresh process; OS file-cache state is NOT controlled and NEVER called cold",
     "- metric probe:",
     ($MetricProbe.GetEnumerator() | ForEach-Object { "  - $($_.Key): $($_.Value)" }),
     "- runs: $($script:Rows.Count), failures: $($script:Failures)",
     "- files: runs.csv, ``*.samples.csv`` (1 Hz), ``*.stdout.log``, ``*.stderr.log``, ``*.command.txt``, ``logs\`` (engine logs via --logs)",
     "- values: UNAVAILABLE = counter missing on this system; NOT_PARSED = field absent from output; 0 = real measured zero. They are never interchanged.",
+    "- status MEASUREMENT_INCOMPLETE = the sampler job failed or its CSV is invalid: the run's counters are unusable and the experiment exits nonzero; it is never reported as OK.",
+    "- CSV numbers are InvariantCulture (dot decimal) regardless of the Windows display locale.",
     "",
     "Status of the measurements: MEASURED only for the rows in runs.csv of THIS directory; compare medians per mode, keep failures visible."
 ) | Out-File -Encoding utf8 $summary
@@ -326,5 +416,5 @@ if ($script:Failures -gt 0) {
     Write-Host "STATUS: FAILED - $script:Failures required run(s) failed; see runs.csv and *.stderr.log"
     exit 1
 }
-Write-Host "STATUS: OK - all runs exited 0 with non-empty output; inspect runs.csv before any conclusion."
+Write-Host "STATUS: OK - all runs exited 0 with non-empty output and valid sampler CSVs; inspect runs.csv before any conclusion."
 exit 0

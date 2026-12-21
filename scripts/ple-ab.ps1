@@ -518,7 +518,7 @@ $summary = Join-Path $runRoot "summary.md"
     "",
     "- model: ``$Model``",
     "- preset: ``$Preset`` (single source of kv/drafter/spec/model; identity source unless -Model given)",
-    "- preset parameters passed explicitly: --gpu $($PresetCfg.gpu) --kv $Kv --drafter $Drafter --spec $Spec --vision $($PresetCfg.vision) --max-running $($PresetCfg.maxRunning) (no implicit engine defaults); --ple-io is the A/B variable ($mode arm of this pair)",
+    "- preset parameters passed explicitly: --gpu $($PresetCfg.gpu) --kv $Kv --drafter $Drafter --spec $Spec --vision $($PresetCfg.vision) --max-running $($PresetCfg.maxRunning) (no implicit engine defaults); --ple-io is the A/B variable (both arms passed explicitly)",
     "- bench: ``$Bench``",
     "- contexts: $ctxList (each <= preset max-context $($PresetCfg.maxContext)); --seed $Seed (identical in both modes; only --ple-io differs)",
     "- generation length: the bench's per-fixture kDecode (bench_common.hpp:114: conv 1200, struct 8192, prose 1200 tokens) - no CLI length flag exists for the bench; the ACTUAL generated token count of every run is recorded in runs.csv `gen_tokens` (NOT_PARSED when the output lacks the run lines)",

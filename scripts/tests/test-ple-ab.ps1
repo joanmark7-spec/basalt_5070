@@ -124,6 +124,10 @@ Check "per-run stderr logs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*
 Check "per-run command files exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.command.txt").Count -eq 4)
 Check "per-run sample CSVs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.samples.csv").Count -eq 4)
 Check "model path with spaces recorded in summary" ((Get-Content -LiteralPath (Join-Path $dir1 "summary.md") -Raw) -match [regex]::Escape($model))
+$sumRaw = Get-Content -LiteralPath (Join-Path $dir1 "summary.md") -Raw
+Check "summary lists preset --gpu 0 / --vision off / --max-running 1" ($sumRaw -match "--gpu 0" -and $sumRaw -match "--vision off" -and $sumRaw -match "--max-running 1")
+Check "summary has no Hashtable interpolation artifact" ($sumRaw -notmatch "Hashtable")
+Check "summary has no empty ( arm of this pair) clause" ($sumRaw -notmatch "arm of this pair")
 # review fix #1: the CSV header must reach the sampler JOB (jobs see no caller variables)
 $expectedHdr = "timestamp,run_tag,mode,process_count,process_working_set_bytes,process_private_bytes,process_page_faults_total,system_commit_used_bytes,system_available_ram_bytes,system_page_reads_per_sec,disk_read_bytes_per_sec_system,gpu_mem_used_mib,gpu_util_percent"
 $hdr1 = Get-Content -LiteralPath (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.samples.csv")[0].FullName) -TotalCount 1

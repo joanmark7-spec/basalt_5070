@@ -18,8 +18,12 @@ from serve import ROOT
 
 DOCS = ROOT / "docs"
 SKIP = {"community", "img", "assets"}
+# fork worklogs are engineering notes, not user docs: keep them out of the search index so their
+# sections cannot shift the corpus statistics (idf uses n = all indexed sections) or crowd answers;
+# read() still serves them (its check uses SKIP alone)
+SEARCH_SKIP = SKIP | {"fork-5070"}
 TOP = 8                                   # sections a search returns
-LOW = ("changelog/", "architecture/", "precision/", "ci/")   # pages that rank after all others
+LOW = ("changelog/", "architecture/", "precision/", "ci/", "fork-5070/")   # pages that rank after all others
 SNIPPET = 300                             # characters of each
 READ_CAP = 16000                          # characters of one read
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t#]*$")
@@ -62,7 +66,7 @@ def _files(base: Path) -> list[tuple[str, str, int]]:
         for e in entries:
             name = e.name
             if e.is_dir(follow_symlinks=False):
-                if top and name in SKIP:
+                if top and name in SEARCH_SKIP:
                     continue
                 walk(e.path, f"{prefix}{name}/", False)
             elif name.endswith(".md") and e.is_file():

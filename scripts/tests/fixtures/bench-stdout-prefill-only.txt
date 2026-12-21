@@ -1,0 +1,6 @@
+basalt-bench  build a4cfc94  power limit 500 W
+
+  run 1 pp16384 16384 tokens, 4800 t/s engine, 4610 t/s wall
+|    test |  t/s | accept % | draft len |
+|---------|------|----------|-----------|
+| pp16384 | 4800 |        - |         - |

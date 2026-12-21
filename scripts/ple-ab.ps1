@@ -10,8 +10,10 @@
 #     to short + long points (8192, 32768, 65536) and each is capped by the preset's max-context.
 #   * Unique experiment directory: raw stdout, raw stderr, exact command, per-run engine logs
 #     (--logs), sample CSVs, runs.csv, summary.md. Nothing is overwritten.
-#   * Metrics: UNAVAILABLE (counter missing) and NOT_PARSED (text absent) and 0 (real zero) are
-#     three distinct values. Failed runs never become zeros. Nonzero exit if any required run fails.
+#   * Metrics: UNAVAILABLE (no real source for this metric, e.g. ttft_ms) and NOT_PARSED (the
+#     metric's line is absent from output) and PARSE_FAILED (stdout format not recognized - never
+#     a successful measurement) and 0 (real zero) are four distinct values. Failed runs never
+#     become zeros. Nonzero exit if any required run fails.
 #   * Sampler contract: the CSV header is passed INTO the job (jobs see no caller variables), the
 #     job's errors and the CSV's header/data rows are verified, and any sampler problem makes the
 #     run MEASUREMENT_INCOMPLETE - never OK - and fails the experiment (exit 1).
@@ -39,8 +41,18 @@
 #                                / bytes per second / SYSTEM-WIDE (NOT basalt-specific) / 1 s /
 #                                rate counter, cooked value; localized names -> UNAVAILABLE
 #   gpu_mem_used_mib, gpu_util_percent  nvidia-smi query / MiB, percent / GPU 0 / 1 s / needs nvidia-smi
-#   ttft_ms, prefill_tps, decode_tps     parsed from bench stdout (regex best-effort, invariant) /
-#                                ms, tok/s, tok/s / per run / NOT_PARSED when the output lacks them
+#   ttft_ms                     parsed ONLY from a strict "ttft N ms" line on bench stdout /
+#                                ms / per run / UNAVAILABLE otherwise - the text output has NO
+#                                TTFT line (first_token_s exists only in -o json), so a number
+#                                near the letters "ttft" in other text is never taken (never invented)
+#   prefill_engine_tps,
+#   prefill_wall_tps            means over the prefill run lines, engine and wall KEPT SEPARATE
+#                                ("run N ppD D tokens, E t/s engine, W t/s wall",
+#                                bench_sessions.cpp:315) / tok/s / per run /
+#                                NOT_PARSED when the line is absent; PARSE_FAILED on bad format
+#   decode_tps                  mean tok/s over ALL decode run lines ("run N <name> X tok/s,
+#                                Y tokens", bench_sessions.cpp:287) / tok/s / per run /
+#                                NOT_PARSED when the line is absent; PARSE_FAILED on bad format
 #   gen_tokens                   ACTUAL generated tokens: sum over the bench decode run lines
 #                                ("run N <test> X tok/s, Y tokens", bench_sessions.cpp:287);
 #                                per run / NOT_PARSED when the output lacks them. Generation
@@ -269,21 +281,72 @@ function Get-CounterDelta([string]$csvPath, [string]$col) {
     return Format-Inv ($vals[-1] - $vals[0]) "F0"
 }
 function Parse-BenchText([string]$path) {
-    $ttft = "NOT_PARSED"; $pf = "NOT_PARSED"; $dc = "NOT_PARSED"; $gt = "NOT_PARSED"
-    if (-not (Test-Path -LiteralPath $path)) { return @($ttft, $pf, $dc, $gt) }
+    # Parses the REAL basalt-bench stdout printed by src/program/bench_sessions.cpp:
+    #   decode : "  run N <name:> X.X tok/s, Y tokens"  (line 287, %.1f / %lld)
+    #   prefill: "  run N ppD D tokens, E t/s engine, W t/s wall" (line 315, %.0f / %.0f)
+    # Everything else (build header, md report table) is ignored. Rules:
+    #   * a line that STARTS with "run" but matches neither format, or stdout without a
+    #     single run line -> every metric PARSE_FAILED and ok=$false: an unsupported
+    #     format is never reported as a successful measurement;
+    #   * a metric whose line is absent -> NOT_PARSED (never 0, never a guess);
+    #   * ttft_ms: the text output has no TTFT line (first_token_s exists only in -o json),
+    #     so it stays UNAVAILABLE unless a strict "ttft N ms" line is actually present;
+    #   * decode_tps = mean tok/s over ALL decode run lines (bench repeats per -r);
+    #     prefill_engine_tps / prefill_wall_tps = means over prefill lines, engine and
+    #     wall kept SEPARATE; gen_tokens = SUM of decode tokens; numbers formatted with
+    #     InvariantCulture (dot decimal), never the locale's separator.
+    $r = @{ ok = $false; ttft = "UNAVAILABLE"; pf_engine = "NOT_PARSED"; pf_wall = "NOT_PARSED";
+            decode = "NOT_PARSED"; gen = "NOT_PARSED" }
+    if (-not (Test-Path -LiteralPath $path)) { return $r }
     $t = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
-    if ($t) {
-        $m = [regex]::Matches($t, "(?i)ttft[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)"); if ($m.Count) { $ttft = $m[$m.Count - 1].Groups[1].Value }
-        $m = [regex]::Matches($t, "(?i)prefill[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)\s*tok"); if ($m.Count) { $pf = $m[$m.Count - 1].Groups[1].Value }
-        $m = [regex]::Matches($t, "(?i)decode[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)\s*tok"); if ($m.Count) { $dc = $m[$m.Count - 1].Groups[1].Value }
-        # ACTUAL generated tokens (review fix #2): one match per decode run, the bench's
-        # own line "  run N <test> X tok/s, Y tokens" (bench_sessions.cpp:287). The prefill
-        # line prints "Y tokens, X t/s" (tokens FIRST) so it never matches this pattern.
-        # Sum = total tokens this invocation actually generated.
-        $m = [regex]::Matches($t, "(?i)tok/s,\s*([0-9]+)\s+tokens")
-        if ($m.Count) { $gt = 0; foreach ($x in $m) { $gt += [int]$x.Groups[1].Value } }
+    if ([string]::IsNullOrEmpty($t)) { return $r }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $rePf = [regex]'^\s*run\s+(\d+)\s+pp(\d+)\s+(\d+)\s+tokens,\s*([0-9]+(?:\.[0-9]+)?)\s+t/s engine,\s*([0-9]+(?:\.[0-9]+)?)\s+t/s wall\s*$'
+    $reDec = [regex]'^\s*run\s+(\d+)\s+([A-Za-z][A-Za-z0-9_]*)\s+([0-9]+(?:\.[0-9]+)?)\s+tok/s,\s*([0-9]+)\s+tokens\s*$'
+    $reTtft = [regex]'^\s*ttft\s+([0-9]+(?:\.[0-9]+)?)\s+ms\s*$'
+    $reRun = [regex]'^\s*run\b'
+    $dtps = New-Object System.Collections.Generic.List[double]
+    $dtok = [long]0
+    $pe = New-Object System.Collections.Generic.List[double]
+    $pw = New-Object System.Collections.Generic.List[double]
+    $runSeen = 0; $bad = $false
+    foreach ($ln in ($t -split "`r?`n")) {
+        $mT = $reTtft.Match($ln)
+        if ($mT.Success) { $r.ttft = $mT.Groups[1].Value; continue }
+        if (-not $reRun.IsMatch($ln)) { continue }
+        $runSeen++
+        $m = $rePf.Match($ln)
+        if ($m.Success) {
+            [void]$pe.Add([double]::Parse($m.Groups[4].Value, $inv))
+            [void]$pw.Add([double]::Parse($m.Groups[5].Value, $inv))
+            continue
+        }
+        $m = $reDec.Match($ln)
+        if ($m.Success) {
+            [void]$dtps.Add([double]::Parse($m.Groups[3].Value, $inv))
+            $dtok += [long]::Parse($m.Groups[4].Value, $inv)
+            continue
+        }
+        $bad = $true    # a "run ..." line in a format this parser does not know
     }
-    return @($ttft, $pf, $dc, $gt)
+    if ($runSeen -eq 0 -or $bad) {
+        $r.decode = "PARSE_FAILED"; $r.gen = "PARSE_FAILED"
+        $r.pf_engine = "PARSE_FAILED"; $r.pf_wall = "PARSE_FAILED"
+        return $r
+    }
+    $r.ok = $true
+    if ($dtps.Count -gt 0) {
+        $sum = 0.0; foreach ($v in $dtps) { $sum += $v }
+        $r.decode = Format-Inv ($sum / $dtps.Count) "F1"
+        $r.gen = $dtok.ToString($inv)
+    }
+    if ($pe.Count -gt 0) {
+        $se = 0.0; foreach ($v in $pe) { $se += $v }
+        $sw = 0.0; foreach ($v in $pw) { $sw += $v }
+        $r.pf_engine = Format-Inv ($se / $pe.Count) "F1"
+        $r.pf_wall = Format-Inv ($sw / $pw.Count) "F1"
+    }
+    return $r
 }
 
 # ---- per-run invocation ------------------------------------------------------
@@ -360,18 +423,20 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode, [int]$ctx) 
 
     $stdoutBytes = 0
     if (Test-Path -LiteralPath $stdout) { $stdoutBytes = (Get-Item -LiteralPath $stdout).Length }
-    # status precedence: real run failure > empty output > sampler/measurement problem > OK.
+    $p = Parse-BenchText $stdout
+    # status precedence: real run failure > empty output > unparsable stdout (PARSE_FAILED,
+    # never a successful measurement) > sampler/measurement problem > OK.
     # A sampler failure is NEVER reported as OK (review: MEASUREMENT_INCOMPLETE).
     $status = "OK"
     if ($exitCode -ne 0) { $status = "FAILED_EXIT_$exitCode" }
     elseif ($stdoutBytes -eq 0) { $status = "FAILED_EMPTY_OUTPUT" }
+    elseif (-not $p.ok) { $status = "PARSE_FAILED" }
     elseif ($samplerOk -ne "OK") { $status = "MEASUREMENT_INCOMPLETE" }
     if ($status -ne "OK") { $script:Failures++ }
 
-    $p = Parse-BenchText $stdout
-    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},{23}" -f `
+    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},{23},{24}" -f `
         $pair, $orderInPair, $mode, $ctx, (Csv-Escape $tag), "fresh-process", (Csv-Escape $cacheState), $exitCode, (Csv-Escape $status), `
-        $p[0], $p[1], $p[2], $p[3], `
+        $p.ttft, $p.pf_engine, $p.pf_wall, $p.decode, $p.gen, `
         (Get-NumericPeak $samples 'process_working_set_bytes'), `
         (Get-NumericPeak $samples 'process_private_bytes'), `
         (Get-CounterDelta $samples 'process_page_faults_total'), `
@@ -397,7 +462,7 @@ foreach ($ctx in $Contexts) {
 
 # ---- outputs -----------------------------------------------------------------
 $runsCsv = Join-Path $runRoot "runs.csv"
-"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_tps,decode_tps,gen_tokens,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
+"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_engine_tps,prefill_wall_tps,decode_tps,gen_tokens,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
     Out-File -Encoding ascii $runsCsv
 $script:Rows | ForEach-Object { $_ | Out-File -Append -Encoding ascii $runsCsv }
 
@@ -418,8 +483,10 @@ $summary = Join-Path $runRoot "summary.md"
     ($MetricProbe.GetEnumerator() | ForEach-Object { "  - $($_.Key): $($_.Value)" }),
     "- runs: $($script:Rows.Count), failures: $($script:Failures)",
     "- files: runs.csv, ``*.samples.csv`` (1 Hz), ``*.stdout.log``, ``*.stderr.log``, ``*.command.txt``, ``logs\`` (engine logs via --logs)",
-    "- values: UNAVAILABLE = counter missing on this system; NOT_PARSED = field absent from output; 0 = real measured zero. They are never interchanged.",
+    "- values: UNAVAILABLE = no real source for this metric on this run (ttft_ms: bench text output has no TTFT line); NOT_PARSED = the metric's line is absent from output; PARSE_FAILED = stdout has no recognizable bench run lines (or a malformed one) - never a successful measurement; 0 = real measured zero. They are never interchanged.",
+    "- bench metrics from stdout: decode_tps = mean tok/s over `run N <name> X tok/s, Y tokens` (bench_sessions.cpp:287); prefill_engine_tps / prefill_wall_tps = means over `run N ppD D tokens, E t/s engine, W t/s wall` (:315), engine and wall kept SEPARATE; gen_tokens = sum of decode tokens; all InvariantCulture (dot decimal).",
     "- status MEASUREMENT_INCOMPLETE = the sampler job failed or its CSV is invalid: the run's counters are unusable and the experiment exits nonzero; it is never reported as OK.",
+    "- status PARSE_FAILED = bench stdout format not recognized (unsupported or changed output): metrics unusable, the experiment exits nonzero; it is never reported as OK.",
     "- CSV numbers are InvariantCulture (dot decimal) regardless of the Windows display locale.",
     "",
     "Status of the measurements: MEASURED only for the rows in runs.csv of THIS directory; compare medians per mode, keep failures visible."

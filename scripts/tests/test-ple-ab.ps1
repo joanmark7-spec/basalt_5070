@@ -3,7 +3,11 @@
 # correct CSV columns, UNAVAILABLE (never 0) for missing counters, failure propagation,
 # empty-output detection, paths with spaces, preset-driven kv/drafter/spec, default long
 # contexts, sampler header/result checks (MEASUREMENT_INCOMPLETE), culture-invariant CSV.
-# No GPU, no model.
+# Metrics are parsed from REAL basalt-bench run-line shapes (src/program/bench_sessions.cpp
+# :287/:315) using fixture files under scripts/tests/fixtures/ - never invented strings:
+# correct decode, correct prefill (engine/wall separate), several benchmark runs, absent
+# metrics (NOT_PARSED/UNAVAILABLE, never 0), changed output format and invalid values both
+# -> PARSE_FAILED (never a successful measurement). No GPU, no model.
 $ErrorActionPreference = "Continue"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent $here)
@@ -74,9 +78,10 @@ Check "bench-not-found message" ($r.out -match "bench binary not found")
 Write-Host "== case 3: happy path, Pairs=2 (4 runs), balanced order, UNAVAILABLE not 0 =="
 $argsFile = Join-Path $tmp "args.txt"
 $envOut = Join-Path $tmp "o3"
+$fixtureDefault = Get-Content -Raw -LiteralPath (Join-Path $here "fixtures/bench-stdout-default.txt")
 $r = Invoke-PleAb @{
     STUB_ARGS_FILE = $argsFile
-    STUB_STDOUT    = "decode 12.5 tok/s prefill 1000 tok/s ttft 42.0 ms`n  run 1 conv     12.5 tok/s, 480 tokens"
+    STUB_STDOUT    = $fixtureDefault
 } @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut, "-Pairs", "2", "-Contexts", "8192")
 Check "exit code 0" ($r.code -eq 0)
 $dirs = @(Get-ChildItem -LiteralPath $envOut -Directory -ErrorAction SilentlyContinue)
@@ -92,10 +97,14 @@ Check "process_state is fresh-process for all" (@($rows | Where-Object { $_.proc
 Check "first run labeled first-run with UNKNOWN cache note" ($rows[0].cache_state -match "first-run" -and $rows[0].cache_state -match "UNKNOWN")
 Check "later runs labeled repeat-run" ($rows[1].cache_state -match "repeat-run")
 Check "missing counters are UNAVAILABLE, never 0" ($rows[0].process_working_set_bytes_peak -eq "UNAVAILABLE" -and $rows[0].gpu_util_percent_peak -eq "UNAVAILABLE")
-Check "parsed ttft recorded from output" ($rows[0].ttft_ms -eq "42.0")
-# review fix #2: ACTUAL generated tokens recorded from the bench run line
-Check "gen_tokens records actual generated tokens (480, got $($rows[0].gen_tokens))" ($rows[0].gen_tokens -eq "480")
-Check "gen_tokens recorded for every run" (@($rows | Where-Object { $_.gen_tokens -ne "480" }).Count -eq 0)
+# blocking-defect fix: metrics come from the REAL bench run lines (bench_sessions.cpp:287/:315)
+Check "decode_tps = mean of real decode run lines (56.3, got $($rows[0].decode_tps))" ($rows[0].decode_tps -eq "56.3")
+Check "prefill ENGINE tps parsed separately (4800.0, got $($rows[0].prefill_engine_tps))" ($rows[0].prefill_engine_tps -eq "4800.0")
+Check "prefill WALL tps parsed separately (4610.0, got $($rows[0].prefill_wall_tps))" ($rows[0].prefill_wall_tps -eq "4610.0")
+Check "ttft UNAVAILABLE - text output has no TTFT source (got $($rows[0].ttft_ms))" ($rows[0].ttft_ms -eq "UNAVAILABLE")
+# review fix #2: ACTUAL generated tokens = sum of decode run lines (kDecode 1200+8192+1200)
+Check "gen_tokens records actual generated tokens (10592, got $($rows[0].gen_tokens))" ($rows[0].gen_tokens -eq "10592")
+Check "gen_tokens recorded for every run" (@($rows | Where-Object { $_.gen_tokens -ne "10592" }).Count -eq 0)
 $dir1 = $dirs[0].FullName
 foreach ($f in @("summary.md", "metric-probe.txt")) { Check "$f exists" (Test-Path -LiteralPath (Join-Path $dir1 $f)) }
 Check "per-run stdout logs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.stdout.log").Count -eq 4)
@@ -143,7 +152,7 @@ Check "model path with spaces is ONE token" ($mi -ge 0 -and $invs[0][$mi + 1] -e
 
 Write-Host "== case 4: second experiment gets a fresh directory =="
 $envOut4 = Join-Path $tmp "o4"
-$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args4.txt"); STUB_STDOUT = "ok" } `
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args4.txt"); STUB_STDOUT = $fixtureDefault } `
      @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut4, "-Pairs", "1", "-Contexts", "8192")
 Check "exit code 0" ($r.code -eq 0)
 Check "one new directory" (@(Get-ChildItem -LiteralPath $envOut4 -Directory).Count -eq 1)
@@ -168,13 +177,14 @@ Check "status FAILED_EMPTY_OUTPUT" (@($runs6 | Where-Object { $_.status -eq "FAI
 
 Write-Host "== case 7: default contexts are short + LONG, preset params in every run =="
 $envOut7 = Join-Path $tmp "o7"
-$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args7.txt"); STUB_STDOUT = "ok" } `
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args7.txt"); STUB_STDOUT = $fixtureDefault } `
      @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut7, "-Pairs", "1")
 Check "exit code 0" ($r.code -eq 0)
 $runs7 = Import-Csv -LiteralPath (Get-ChildItem -LiteralPath $envOut7 -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "runs.csv" })
 Check "6 runs (3 contexts x 2 modes)" ($runs7.Count -eq 6)
-# review fix #2: no run lines in the output -> NOT_PARSED (never a fake 0)
-Check "gen_tokens NOT_PARSED when output lacks run lines" (@($runs7 | Where-Object { $_.gen_tokens -ne "NOT_PARSED" }).Count -eq 0)
+# blocking-defect fix: real run lines present -> every row carries the parsed sum (never 0)
+Check "gen_tokens parsed in every row (10592, got $($runs7[0].gen_tokens))" (@($runs7 | Where-Object { $_.gen_tokens -ne "10592" }).Count -eq 0)
+Check "decode_tps parsed in every row (56.3)" (@($runs7 | Where-Object { $_.decode_tps -ne "56.3" }).Count -eq 0)
 $ctxSeq = ($runs7 | ForEach-Object { $_.max_context }) -join ","
 Check "contexts 8192,8192,32768,32768,65536,65536 (got $ctxSeq)" ($ctxSeq -eq "8192,8192,32768,32768,65536,65536")
 $seq7 = ($runs7 | ForEach-Object { $_.mode }) -join ","
@@ -201,7 +211,7 @@ Check "long context 65536 present in commands" ($has65)
 
 Write-Host "== case 8: sampler failure -> MEASUREMENT_INCOMPLETE (never OK), exit 1 =="
 $envOut8 = Join-Path $tmp "o8"
-$r = Invoke-PleAb @{ PLE_TEST_SAMPLER_FAIL = "1"; STUB_ARGS_FILE = (Join-Path $tmp "args8.txt"); STUB_STDOUT = "ok" } `
+$r = Invoke-PleAb @{ PLE_TEST_SAMPLER_FAIL = "1"; STUB_ARGS_FILE = (Join-Path $tmp "args8.txt"); STUB_STDOUT = $fixtureDefault } `
      @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut8, "-Pairs", "1", "-Contexts", "8192")
 Check "exit code 1" ($r.code -eq 1)
 Check "STATUS FAILED printed" ($r.out -match "STATUS: FAILED")
@@ -227,7 +237,8 @@ $savedArgs9 = [Environment]::GetEnvironmentVariable("STUB_ARGS_FILE")
 $savedOut9 = [Environment]::GetEnvironmentVariable("STUB_STDOUT")
 [Environment]::SetEnvironmentVariable("PLE_TEST_SAMPLE_ROWS", "1")
 [Environment]::SetEnvironmentVariable("STUB_ARGS_FILE", (Join-Path $tmp "args9.txt"))
-[Environment]::SetEnvironmentVariable("STUB_STDOUT", "ok")
+$fixture9 = Get-Content -Raw -LiteralPath (Join-Path $here "fixtures/bench-stdout-default.txt")
+[Environment]::SetEnvironmentVariable("STUB_STDOUT", $fixture9)
 try {
     $out9 = & $pwshExe -NoProfile -Command ($pre + $inner + "; exit `$LASTEXITCODE") 2>&1 | Out-String
     $rc9 = $LASTEXITCODE
@@ -244,14 +255,93 @@ Check "runs.csv parses with full column count" ($runs9.Count -eq 2 -and $runs9[0
 Check "ttft-style numeric field uses a DOT (0.1, got '$($runs9[0].system_page_reads_per_sec_peak)')" ($runs9[0].system_page_reads_per_sec_peak -eq "0.1")
 Check "disk peak uses a DOT (1234.5, got '$($runs9[0].disk_read_bytes_per_sec_system_peak)')" ($runs9[0].disk_read_bytes_per_sec_system_peak -eq "1234.5")
 Check "ws peak formatted invariant (1234567.0)" ($runs9[0].process_working_set_bytes_peak -eq "1234567.0")
-# a comma-decimal would add an extra column: every data line must have exactly 22 commas
-$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 24) })
-Check "every runs.csv line has exactly 24 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
+# parsed bench metrics must keep the DOT under ru-RU too (comma would corrupt the CSV)
+Check "decode_tps invariant under ru-RU (56.3, got '$($runs9[0].decode_tps)')" ($runs9[0].decode_tps -eq "56.3")
+Check "prefill engine invariant under ru-RU (4800.0, got '$($runs9[0].prefill_engine_tps)')" ($runs9[0].prefill_engine_tps -eq "4800.0")
+# a comma-decimal would add an extra column: every data line must have exactly 25 fields
+$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 25) })
+Check "every runs.csv line has exactly 25 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
 $samples9 = Get-Content -LiteralPath (Join-Path $dir9.FullName "c8192-p1-direct.samples.csv") -Raw
 Check "samples CSV keeps dot decimals (0.123, 1234.5)" ($samples9 -match "0\.123" -and $samples9 -match "1234\.5")
 # 13 fields per sample line; a comma-decimal would make 14
 $badS9 = @((Get-Content -LiteralPath (Join-Path $dir9.FullName "c8192-p1-direct.samples.csv")) | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 13) })
 Check "every sample line has exactly 13 fields (got $($badS9.Count) bad)" ($badS9.Count -eq 0)
+
+
+function Get-Rows([string]$outRoot) {
+    $d = Get-ChildItem -LiteralPath $outRoot -Directory | Select-Object -First 1
+    return @(Import-Csv -LiteralPath (Join-Path $d.FullName "runs.csv"))
+}
+function Fx([string]$name) { return Get-Content -Raw -LiteralPath (Join-Path $here "fixtures/$name") }
+
+Write-Host "== case 10: correct decode from real run lines; absent prefill metrics -> NOT_PARSED =="
+$envOut10 = Join-Path $tmp "o10"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args10.txt"); STUB_STDOUT = (Fx "bench-stdout-decode-only.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut10, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 0" ($r.code -eq 0)
+$runs10 = Get-Rows $envOut10
+Check "all rows OK" (@($runs10 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
+Check "decode_tps mean of run lines (56.3, got $($runs10[0].decode_tps))" ($runs10[0].decode_tps -eq "56.3")
+Check "gen_tokens sum of decode tokens (10592, got $($runs10[0].gen_tokens))" ($runs10[0].gen_tokens -eq "10592")
+Check "prefill engine NOT_PARSED, never 0 (got $($runs10[0].prefill_engine_tps))" ($runs10[0].prefill_engine_tps -eq "NOT_PARSED")
+Check "prefill wall NOT_PARSED, never 0 (got $($runs10[0].prefill_wall_tps))" ($runs10[0].prefill_wall_tps -eq "NOT_PARSED")
+Check "ttft UNAVAILABLE (no source, got $($runs10[0].ttft_ms))" ($runs10[0].ttft_ms -eq "UNAVAILABLE")
+
+Write-Host "== case 11: correct prefill, engine and wall SEPARATE; absent decode metrics -> NOT_PARSED =="
+$envOut11 = Join-Path $tmp "o11"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args11.txt"); STUB_STDOUT = (Fx "bench-stdout-prefill-only.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut11, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 0" ($r.code -eq 0)
+$runs11 = Get-Rows $envOut11
+Check "all rows OK" (@($runs11 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
+Check "prefill engine tps (4800.0, got $($runs11[0].prefill_engine_tps))" ($runs11[0].prefill_engine_tps -eq "4800.0")
+Check "prefill wall tps separate value (4610.0, got $($runs11[0].prefill_wall_tps))" ($runs11[0].prefill_wall_tps -eq "4610.0")
+Check "decode_tps NOT_PARSED, never 0 (got $($runs11[0].decode_tps))" ($runs11[0].decode_tps -eq "NOT_PARSED")
+Check "gen_tokens NOT_PARSED, never 0 (got $($runs11[0].gen_tokens))" ($runs11[0].gen_tokens -eq "NOT_PARSED")
+
+Write-Host "== case 12: several benchmark runs (reps=2) aggregated correctly =="
+$envOut12 = Join-Path $tmp "o12"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args12.txt"); STUB_STDOUT = (Fx "bench-stdout-reps2.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut12, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 0" ($r.code -eq 0)
+$runs12 = Get-Rows $envOut12
+Check "all rows OK" (@($runs12 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
+Check "decode_tps mean over 6 run lines (55.6, got $($runs12[0].decode_tps))" ($runs12[0].decode_tps -eq "55.6")
+Check "gen_tokens sum over 6 run lines (21184, got $($runs12[0].gen_tokens))" ($runs12[0].gen_tokens -eq "21184")
+Check "prefill engine mean over 2 runs (4775.0, got $($runs12[0].prefill_engine_tps))" ($runs12[0].prefill_engine_tps -eq "4775.0")
+Check "prefill wall mean over 2 runs (4595.0, got $($runs12[0].prefill_wall_tps))" ($runs12[0].prefill_wall_tps -eq "4595.0")
+
+Write-Host "== case 13: absent TTFT source -> UNAVAILABLE; embedded 'ttft N ms' junk never invents it =="
+$envOut13 = Join-Path $tmp "o13"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args13.txt"); STUB_STDOUT = (Fx "bench-stdout-ttft-junk.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut13, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 0" ($r.code -eq 0)
+$runs13 = Get-Rows $envOut13
+Check "all rows OK (run lines are valid)" (@($runs13 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
+Check "ttft stays UNAVAILABLE although stdout says 'ttft 42.0 ms' (got $($runs13[0].ttft_ms))" ($runs13[0].ttft_ms -eq "UNAVAILABLE")
+Check "other metrics still parsed (56.3)" ($runs13[0].decode_tps -eq "56.3")
+
+Write-Host "== case 14: changed output format -> PARSE_FAILED, never a successful measurement =="
+$envOut14 = Join-Path $tmp "o14"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args14.txt"); STUB_STDOUT = (Fx "bench-stdout-changed-format.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut14, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 1 (PARSE_FAILED fails the experiment)" ($r.code -eq 1)
+Check "STATUS FAILED printed" ($r.out -match "STATUS: FAILED")
+Check "no STATUS OK anywhere" ($r.out -notmatch "STATUS: OK")
+$runs14 = Get-Rows $envOut14
+Check "every row PARSE_FAILED" (@($runs14 | Where-Object { $_.status -ne "PARSE_FAILED" }).Count -eq 0)
+Check "metrics marked PARSE_FAILED, never numbers (decode got $($runs14[0].decode_tps))" ($runs14[0].decode_tps -eq "PARSE_FAILED" -and $runs14[0].prefill_engine_tps -eq "PARSE_FAILED" -and $runs14[0].gen_tokens -eq "PARSE_FAILED")
+Check "ttft still UNAVAILABLE (no source)" ($runs14[0].ttft_ms -eq "UNAVAILABLE")
+
+Write-Host "== case 15: invalid values (negative / non-numeric) -> PARSE_FAILED =="
+$envOut15 = Join-Path $tmp "o15"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args15.txt"); STUB_STDOUT = (Fx "bench-stdout-invalid-values.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut15, "-Pairs", "1", "-Contexts", "8192")
+Check "exit code 1 (invalid values fail the experiment)" ($r.code -eq 1)
+Check "no STATUS OK anywhere" ($r.out -notmatch "STATUS: OK")
+$runs15 = Get-Rows $envOut15
+Check "every row PARSE_FAILED" (@($runs15 | Where-Object { $_.status -ne "PARSE_FAILED" }).Count -eq 0)
+Check "no metric becomes a number or 0 (decode got $($runs15[0].decode_tps))" ($runs15[0].decode_tps -eq "PARSE_FAILED" -and $runs15[0].gen_tokens -eq "PARSE_FAILED")
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Write-Host ""

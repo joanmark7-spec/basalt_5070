@@ -21,8 +21,10 @@ Formats are taken from the Basalt C++ source (CONFIRMED), not guessed:
 
   routing src/models/qwen4exp/load/engine_local.cpp drive_pool/drive_pool_multi:
             stream of records: int32 layer, int32 k, k x int32 expert_id, k x f32 weight
-            little-endian; the engine writes layer in 0..47, k >= 1; a force-killed dump can
-            end mid-record - that is rejected with the record index, never silently accepted.
+            little-endian; layers are validated against the MODEL geometry (0 <= layer < nl,
+            the --nl argument, 40 for the target Qwen4) - not against a fixed engine
+            maximum - and k >= 1; a force-killed dump can end mid-record - that is rejected
+            with the record index, never silently accepted.
 
   report  text counters from src/models/qwen4exp/cli/report.cpp (--stats).
 
@@ -40,7 +42,8 @@ from collections import Counter, defaultdict
 TOOL = "analyze_expert_profile.py"
 HEADER_SIZE = 20
 NATIVE_VERSION = 1
-ENGINE_LAYER_MAX = 48          # engine_local.cpp warns and skips layers outside 0..47
+# Layer bounds come from the model geometry nl (read_routing): the engine's arch maximum
+# (48) is NOT a valid bound - a dump with layer 40..47 against a 40-layer model must fail.
 ROUTING_K_MAX = 4096           # sanity bound; top-k for the target model is 8
 
 
@@ -201,9 +204,10 @@ def read_routing(path, nl=40, ne=256):
                                f"{len(raw)} (force-killed dump?)")
         layer, k = struct.unpack_from("<ii", raw, at)
         at += 8
-        if layer < 0 or layer >= ENGINE_LAYER_MAX:
-            raise ProfileError(f"{path}: record {rec}: layer {layer} outside 0..{ENGINE_LAYER_MAX - 1} "
-                               "(the engine only writes 0..47)")
+        if layer < 0 or layer >= nl:
+            # review fix #5: the bound is the model geometry, not a fixed engine maximum
+            raise ProfileError(f"{path}: record {rec}: layer {layer} outside 0..{nl - 1} "
+                               f"(geometry {nl}x{ne} layers x experts)")
         if k < 1 or k > ROUTING_K_MAX:
             raise ProfileError(f"{path}: record {rec}: k={k} outside 1..{ROUTING_K_MAX}")
         need = 4 * k + 4 * k

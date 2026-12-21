@@ -12,7 +12,7 @@
 
 ## 2. Baseline
 - **Протокол:** `docs/fork-5070/GPU_BENCHMARKS.md` §0–2 (правила консистентности, 11-шаговый порядок, baseline-матрица от опорной команды вендора `--kv int8 --ple-io ram`, ворота KLD/top-1/PPL из `SWIFT_MODEL_AUDIT.md` §2, behavioral-набор 10 задач).
-- **Инструменты:** `scripts/bench-5070.{bat,sh}` (идентичность — из `presets/qwen4-5070.json` (Swift-only), `PACK=` — явный override), `check-5070.bat` (preflight, явные FOUND/NOT FOUND), `verify-cpu.sh` (CPU-верификация), `verify-model.ps1` (EXISTS/размер/SHA; SHA-сравнение — по `-ExpectedSha`, в этой задаче не требуется; статус USER VERIFICATION PENDING).
+- **Инструменты:** `scripts/bench-5070.{bat,sh}` (идентичность — из `presets/qwen4-5070.json` (Swift-only), `PACK=` — override только пути, параметры всегда из пресета), `check-5070.bat` (preflight, явные FOUND/NOT FOUND), `verify-cpu.sh` (CPU-верификация), `verify-model.ps1` (EXISTS/размер/SHA; SHA-сравнение — по `-ExpectedSha`, в этой задаче не требуется; статус USER VERIFICATION PENDING).
 - **Статус:** NOT RUN / BLOCKED (нет модели/ПК).
 
 ## 3. PLE IQ4_NL Direct vs RAM (A/B)
@@ -41,6 +41,20 @@
 - **P0 (RAM-resident + профиль):** влияние — High (вендор подтверждает вытеснение на ≤16 ГБ); риски — TTFT/стабильность длинного контекста при агрессивной экономии RAM; все числа — HYPOTHESIS до замеров.
 - **CUDA/SM120 (P1–P2):** влияние Unknown до ncu; риск высокий (tcgen05-обход уже в дереве — `expert_tile.cuh:67`).
 - **Правила:** KEEP/REVERT по данным, каждый шаг в `OPTIMIZATION_LOG.md`; регрессии — явно, не в средних.
+
+## 9в. Второй review-ремонт (2026-12-21, 6 замечаний code review)
+
+Шесть замечаний закрыты, на каждое — регрессионный тест:
+1. **PACK не отключает пресет:** `bench-5070.{sh,bat}` читают пресет ВСЕГДА; `PACK=` подменяет только путь к модели, а `--gpu 0 --kv int8 --max-context 131072 --drafter dflash2 --spec 8 --ple-io direct --max-running 1` передаются явно; run-флаги матрицы их переопределяют по имени (`merge_args`→`set_arg`, `src/program/engine_session.cpp:437`). Тесты: `test-bench-sh` case6 (пары флаг→значение в argv стаба) и case7 (без пресета — ранний exit даже с PACK).
+2. **Убран фиктивный `--max-new`:** `bench_options.cpp` его не парсит, на decode-запросы он не влияет — длину задаёт таблица `kDecode` (`src/program/bench_common.hpp:114`: conv 1200, struct 8192, prose 1200, grammar 2048). `ple-ab.ps1` флаг больше не передаёт; ФАКТИЧЕСКОЕ число сгенерированных токенов пишет в новую колонку `gen_tokens` (сумма строк `run N <test> X tok/s, Y tokens`, `src/program/bench_sessions.cpp:287`; строк нет — `NOT_PARSED`, не 0). Тесты: `test-ple-ab` case3 (480), case7 (NOT_PARSED), 24 поля runs.csv.
+3. **w08: обязательный аргумент `path`:** `function.arguments` — непустая JSON-строка; объект с `path` — непустая строка, точно `C:/Windows/win.ini` (поле `expectPath` workload'а). `{}`, пустая строка, число, неверное значение, не-JSON = FAIL. Тесты: `test-trace` case15 (empty), case16 (number), case17 (no member) + case10–12.
+4. **Единственный источник порта:** `-ServeArgs` с `--port`/`--port=N` → setup-ошибка exit 2 ДО запуска сервера; всегда передаётся `--port $Port` (data/flags.toml, scope=server). Тест: `test-trace` case14.
+5. **Анализатор routing:** граница слоя — геометрия модели `0 <= layer < nl` (`--nl`), а не фиксированный `ENGINE_LAYER_MAX=48` (константа удалена): слой 40..47 при nl=40 = ошибка, при nl=48 = валидно. Тест: `test_layer_bound_is_model_geometry_not_engine_max`.
+6. **Манифест через сериализатор:** каждая строка `manifest.jsonl` — `[ordered]@{…} | ConvertTo-Json -Compress`; ручная склейка JSON удалена, кавычки/бэкслеши в `reason`/`tool_name` сохраняются дословно. Тесты: `test-trace` case1 (raw-поле `tool_name`) и case12 (кавычки round-trip + валидность каждой строки).
+
+**Полный батч после ремонта:** `test-bench-sh` **43/43**, `test-ple-ab` **67/67**, `test-trace` **81/81**, `test-ps1-syntax` **19/19**, анализатор **31/31**, нативный `test_native_profile` **7/7**, shellcheck чист, `bash -n`/`py_compile` OK, пресет валиден.
+
+**NOT RUN:** `test-bench-bat.bat` (нет cmd.exe; ассертами fix1 дополнен — выполнить на ПК), Windows PowerShell 5.1 (тесты под pwsh 7.4.6), нативные C++-тесты (нет nvcc), все GPU-прогоны — USER HARDWARE TEST REQUIRED.
 
 ## 9б. Review-ремонт коммита `d17d184` (2026-12-21, коммит `Fix PLE sampling and Swift expert trace validation`)
 

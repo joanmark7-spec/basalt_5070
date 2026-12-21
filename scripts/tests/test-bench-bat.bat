@@ -48,6 +48,11 @@ set "RC2=!ERRORLEVEL!"
 if "!RC2!"=="0" (call :OK "exit 0") else (call :BAD "exit 0, got !RC2!")
 if not exist "%MOCK_INFO%" (call :BAD "stub recorded argv") else (
     findstr /x /c:"ARGV %PACK%" "%MOCK_INFO%" >nul && (call :OK "model path is ONE argv token") || (call :BAD "model path is ONE argv token")
+    rem review fix #1: PACK overrides the path only - preset parameters must still
+    rem reach the engine (these tokens appear ONLY in BENCH_GLOBAL, never in run flags)
+    findstr /x /c:"ARGV --max-context" "%MOCK_INFO%" >nul && findstr /x /c:"ARGV 131072" "%MOCK_INFO%" >nul && (call :OK "PACK keeps preset max-context") || (call :BAD "PACK keeps preset max-context")
+    findstr /x /c:"ARGV --gpu" "%MOCK_INFO%" >nul && (call :OK "PACK keeps preset gpu") || (call :BAD "PACK keeps preset gpu")
+    findstr /x /c:"ARGV --max-running" "%MOCK_INFO%" >nul && (call :OK "PACK keeps preset max-running") || (call :BAD "PACK keeps preset max-running")
     rem exactly one ARGV_START: one engine invocation (the matrix runs share one log tree;
     rem the stub is invoked once per run - count them)
     set "NSTART=0"

@@ -18,7 +18,11 @@ Mimics only what the trace script relies on:
       w08-text  always answers with plain text content, even for tool requests (a required
                 tool_call must FAIL as plain text)
       w08-wrong-tool  tool requests get a tool_call with the WRONG name (must FAIL)
-      w08-bad-args    tool requests get the right name but non-JSON arguments (must FAIL)
+      w08-bad-args    tool requests get the right name but non-JSON arguments that
+                      CONTAIN double quotes (must FAIL; also the JSONL quote round-trip case)
+      w08-path-empty  right name, arguments {"path": ""} - an empty path string (must FAIL)
+      w08-path-number right name, arguments {"path": 5} - a numeric path (must FAIL)
+      w08-path-emptyobj  right name, arguments {} - no path member (must FAIL)
   * appends an audit trail to $MOCK_INFO: ARGV entries, the bound LISTEN port, and each
     request's path + Host header, so tests can assert argv quoting and endpoint consistency.
 No model, no GPU, stdlib only.
@@ -108,7 +112,8 @@ class Handler(BaseHTTPRequestHandler):
         #   ok/slow        - on EVERY request, so the last workload rewrites the profile
         #   ok-late        - only on a "ping" trigger (save-wait loop)
         #   stale-prof     - only on the FIRST request (profile never updated afterwards)
-        if MODE in ("ok", "slow", "w08-text", "w08-wrong-tool", "w08-bad-args"):
+        if MODE in ("ok", "slow", "w08-text", "w08-wrong-tool", "w08-bad-args",
+                    "w08-path-empty", "w08-path-number", "w08-path-emptyobj"):
             write_artifacts()
         if MODE == "stale-prof" and REQ_N == 1:
             write_artifacts()
@@ -124,7 +129,14 @@ class Handler(BaseHTTPRequestHandler):
             if MODE == "w08-wrong-tool":
                 name = "read_file"
             if MODE == "w08-bad-args":
-                args = "not-json{{"
+                # embedded double quotes: the manifest serializer must round-trip them
+                args = 'not-json "quoted" {{'
+            elif MODE == "w08-path-empty":
+                args = json.dumps({"path": ""})
+            elif MODE == "w08-path-number":
+                args = json.dumps({"path": 5})
+            elif MODE == "w08-path-emptyobj":
+                args = "{}"
             payload = {"choices": [{"message": {"content": None, "tool_calls": [
                 {"id": "call_1", "type": "function",
                  "function": {"name": name, "arguments": args}}]}}]}

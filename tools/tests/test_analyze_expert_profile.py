@@ -217,6 +217,21 @@ class TestRouting(unittest.TestCase):
         with self.assertRaisesRegex(m.ProfileError, "record 0: layer -1"):
             m.read_routing(self.write("lm1.bin", self.rec(-1, [1])), 40, 256)
 
+    def test_layer_bound_is_model_geometry_not_engine_max(self):
+        # review fix #5: the bound is 0 <= layer < nl (model geometry). The old fixed
+        # ENGINE_LAYER_MAX=48 check wrongly accepted layer 40..47 for the 40-layer model.
+        freq, tokens, per_layer, meta = m.read_routing(self.write("l39.bin", self.rec(39, [1])), 40, 256)
+        self.assertEqual(tokens, 1)
+        with self.assertRaisesRegex(m.ProfileError, "record 0: layer 40"):
+            m.read_routing(self.write("l40.bin", self.rec(40, [1])), 40, 256)
+        with self.assertRaisesRegex(m.ProfileError, "record 0: layer 47"):
+            m.read_routing(self.write("l47.bin", self.rec(47, [1])), 40, 256)
+        # the bound follows nl: layer 47 is valid for a 48-layer geometry
+        freq, tokens, per_layer, meta = m.read_routing(self.write("l47n48.bin", self.rec(47, [1])), 48, 256)
+        self.assertEqual(tokens, 1)
+        # the fixed engine maximum is gone - nothing consults it
+        self.assertFalse(hasattr(m, "ENGINE_LAYER_MAX"))
+
     def test_refuses_k_zero_and_huge(self):
         with self.assertRaisesRegex(m.ProfileError, "k=0"):
             m.read_routing(self.write("k0.bin", struct.pack("<ii", 0, 0)), 40, 256)

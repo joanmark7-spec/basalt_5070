@@ -76,7 +76,7 @@ $argsFile = Join-Path $tmp "args.txt"
 $envOut = Join-Path $tmp "o3"
 $r = Invoke-PleAb @{
     STUB_ARGS_FILE = $argsFile
-    STUB_STDOUT    = "decode 12.5 tok/s prefill 1000 tok/s ttft 42.0 ms"
+    STUB_STDOUT    = "decode 12.5 tok/s prefill 1000 tok/s ttft 42.0 ms`n  run 1 conv     12.5 tok/s, 480 tokens"
 } @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut, "-Pairs", "2", "-Contexts", "8192")
 Check "exit code 0" ($r.code -eq 0)
 $dirs = @(Get-ChildItem -LiteralPath $envOut -Directory -ErrorAction SilentlyContinue)
@@ -93,6 +93,9 @@ Check "first run labeled first-run with UNKNOWN cache note" ($rows[0].cache_stat
 Check "later runs labeled repeat-run" ($rows[1].cache_state -match "repeat-run")
 Check "missing counters are UNAVAILABLE, never 0" ($rows[0].process_working_set_bytes_peak -eq "UNAVAILABLE" -and $rows[0].gpu_util_percent_peak -eq "UNAVAILABLE")
 Check "parsed ttft recorded from output" ($rows[0].ttft_ms -eq "42.0")
+# review fix #2: ACTUAL generated tokens recorded from the bench run line
+Check "gen_tokens records actual generated tokens (480, got $($rows[0].gen_tokens))" ($rows[0].gen_tokens -eq "480")
+Check "gen_tokens recorded for every run" (@($rows | Where-Object { $_.gen_tokens -ne "480" }).Count -eq 0)
 $dir1 = $dirs[0].FullName
 foreach ($f in @("summary.md", "metric-probe.txt")) { Check "$f exists" (Test-Path -LiteralPath (Join-Path $dir1 $f)) }
 Check "per-run stdout logs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.stdout.log").Count -eq 4)
@@ -170,6 +173,8 @@ $r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args7.txt"); STUB_STDOUT 
 Check "exit code 0" ($r.code -eq 0)
 $runs7 = Import-Csv -LiteralPath (Get-ChildItem -LiteralPath $envOut7 -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName "runs.csv" })
 Check "6 runs (3 contexts x 2 modes)" ($runs7.Count -eq 6)
+# review fix #2: no run lines in the output -> NOT_PARSED (never a fake 0)
+Check "gen_tokens NOT_PARSED when output lacks run lines" (@($runs7 | Where-Object { $_.gen_tokens -ne "NOT_PARSED" }).Count -eq 0)
 $ctxSeq = ($runs7 | ForEach-Object { $_.max_context }) -join ","
 Check "contexts 8192,8192,32768,32768,65536,65536 (got $ctxSeq)" ($ctxSeq -eq "8192,8192,32768,32768,65536,65536")
 $seq7 = ($runs7 | ForEach-Object { $_.mode }) -join ","
@@ -240,8 +245,8 @@ Check "ttft-style numeric field uses a DOT (0.1, got '$($runs9[0].system_page_re
 Check "disk peak uses a DOT (1234.5, got '$($runs9[0].disk_read_bytes_per_sec_system_peak)')" ($runs9[0].disk_read_bytes_per_sec_system_peak -eq "1234.5")
 Check "ws peak formatted invariant (1234567.0)" ($runs9[0].process_working_set_bytes_peak -eq "1234567.0")
 # a comma-decimal would add an extra column: every data line must have exactly 22 commas
-$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 23) })
-Check "every runs.csv line has exactly 23 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
+$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 24) })
+Check "every runs.csv line has exactly 24 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
 $samples9 = Get-Content -LiteralPath (Join-Path $dir9.FullName "c8192-p1-direct.samples.csv") -Raw
 Check "samples CSV keeps dot decimals (0.123, 1234.5)" ($samples9 -match "0\.123" -and $samples9 -match "1234\.5")
 # 13 fields per sample line; a comma-decimal would make 14

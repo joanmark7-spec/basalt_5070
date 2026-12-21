@@ -2,7 +2,9 @@
 # Qwen4-5070 Runtime — baseline matrix B1..B7. Linux variant; for Windows use bench-5070.bat.
 # Target model identity: Swift-Qwen4-35B-A3B-NVFP4.basalt ONLY.
 #   - default identity comes from presets/qwen4-5070.json (single source of truth);
-#   - an externally supplied PACK= overrides it explicitly (never silently, never STQ).
+#   - an externally supplied PACK= overrides only the model PATH — every other
+#     parameter is still read from the preset and passed explicitly (never silently,
+#     never STQ; code review fix #1).
 # Engine flag syntax (verified against src/program/bench_options.cpp for this revision):
 #   basalt-bench (--model FILE | --config FILE) [options] [-- ENGINE ARGS...]
 #   every unknown --flag is passed to the engine as given; --spec is a bench option, forwarded.
@@ -11,29 +13,48 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 BENCH="${BENCH:-bin/basalt-bench}"
-PRESET="presets/qwen4-5070.json"
+PRESET="${PRESET:-presets/qwen4-5070.json}"
 FAILURES=0
 
-# ---- model identity ---------------------------------------------------------
-MODEL_MODE=""
-MODEL_PATH=""
-if [ -n "${PACK:-}" ]; then
-  MODEL_MODE="PACK-override"
-  MODEL_PATH="$PACK"
-else
-  [ -f "$PRESET" ] || { echo "ERROR: preset not found: $PRESET"; exit 1; }
-  MODEL_PATH="$(python3 - "$PRESET" <<'PY'
+# ---- preset parameters (single source of truth, read in BOTH modes) --------
+# Code review fix #1: PACK= overrides only the model PATH; every other parameter
+# (gpu, kv, max-context, drafter, spec, ple-io, max-running) comes from the preset
+# and is passed explicitly, so a different model path never changes the setup.
+# Without PACK the preset file itself is passed via --config (bench converts it to
+# engine words, serve/config.py read_config).
+[ -f "$PRESET" ] || { echo "ERROR: preset not found: $PRESET"; exit 1; }
+PRESET_VALS="$(python3 - "$PRESET" <<'PY'
 import json, os, re, sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8-sig").read()
 text = re.sub(r"(?m)^\s*//.*$", "", text)          # serve/util/config_json.py strips // lines the same way
 data = json.loads(text)
-model = data["models"][0]["model"]
-print(os.path.abspath(os.path.join(os.path.dirname(path), model)))
+m = data["models"][0]
+base = os.path.dirname(path)
+# one value per line: model(abs), gpu, kv, max-context, drafter, spec, ple-io, max-running
+vals = [os.path.abspath(os.path.join(base, m["model"])), m["gpu"], m["kv"], str(m["max-context"]),
+        m["drafter"], str(m["spec"]), m["ple-io"], str(m["max-running"])]
+for v in vals:
+    print(v)
 PY
-)" || { echo "ERROR: could not read the model path from $PRESET"; exit 1; }
-  [ -n "$MODEL_PATH" ] || { echo "ERROR: empty model path in $PRESET"; exit 1; }
+)" || { echo "ERROR: could not read the preset parameters from $PRESET"; exit 1; }
+mapfile -t PV <<< "$PRESET_VALS"
+[ "${#PV[@]}" -eq 8 ] || { echo "ERROR: preset yielded ${#PV[@]} values, expected 8: $PRESET"; exit 1; }
+for i in 0 1 2 3 4 5 6 7; do
+  [ -n "${PV[$i]}" ] || { echo "ERROR: preset value #$i is empty in $PRESET"; exit 1; }
+done
+P_MODEL="${PV[0]}"; P_GPU="${PV[1]}"; P_KV="${PV[2]}"; P_CTX="${PV[3]}"
+P_DRAFTER="${PV[4]}"; P_SPEC="${PV[5]}"; P_PLE="${PV[6]}"; P_MR="${PV[7]}"
+
+# ---- model identity ---------------------------------------------------------
+MODEL_MODE=""
+MODEL_PATH=""
+if [ -n "${PACK:-}" ]; then
+  MODEL_MODE="PACK-override (path only; parameters from $PRESET)"
+  MODEL_PATH="$PACK"
+else
   MODEL_MODE="preset ($PRESET)"
+  MODEL_PATH="$P_MODEL"
 fi
 
 [ -f "$MODEL_PATH" ] || {
@@ -54,7 +75,14 @@ mkdir -p "$OUTDIR/logs" || { echo "ERROR: cannot create $OUTDIR"; exit 1; }
 OUT="$OUTDIR/bench-raw.log"
 
 if [ -n "${PACK:-}" ]; then
-  BENCH_GLOBAL=(--model "$MODEL_PATH")
+  # PACK mode: --model <PACK> plus EVERY preset parameter, passed as engine words
+  # (bench forwards them: --gpu/--spec are bench options forwarded at
+  # bench_main.cpp:98,113-118; the rest are engine passthrough flags). Run-level
+  # flags below override by name (merge_args -> set_arg, engine_session.cpp:437),
+  # so the B1..B7 matrix still changes only what it means to change.
+  BENCH_GLOBAL=(--model "$MODEL_PATH"
+    --gpu "$P_GPU" --kv "$P_KV" --max-context "$P_CTX"
+    --drafter "$P_DRAFTER" --spec "$P_SPEC" --ple-io "$P_PLE" --max-running "$P_MR")
 else
   BENCH_GLOBAL=(--config "$PRESET")
 fi

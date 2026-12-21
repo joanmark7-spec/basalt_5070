@@ -41,13 +41,18 @@
 #   gpu_mem_used_mib, gpu_util_percent  nvidia-smi query / MiB, percent / GPU 0 / 1 s / needs nvidia-smi
 #   ttft_ms, prefill_tps, decode_tps     parsed from bench stdout (regex best-effort, invariant) /
 #                                ms, tok/s, tok/s / per run / NOT_PARSED when the output lacks them
+#   gen_tokens                   ACTUAL generated tokens: sum over the bench decode run lines
+#                                ("run N <test> X tok/s, Y tokens", bench_sessions.cpp:287);
+#                                per run / NOT_PARSED when the output lacks them. Generation
+#                                length itself is the bench's per-fixture kDecode table
+#                                (bench_common.hpp:114: conv 1200, struct 8192, prose 1200) -
+#                                there is no CLI length flag for the bench, so none is passed.
 param(
     [string]$Model = "",            # empty = take presets/qwen4-5070.json models[0].model (single source)
     [string]$Bench = "bin\basalt-bench.exe",
     [string]$Preset = "presets\qwen4-5070.json",
     [string]$OutRoot = "bench-results\ple-ab",
     [int[]]$Contexts = @(8192, 32768, 65536),  # short + LONG contexts; each capped by preset max-context
-    [int]$MaxNew = 512,
     [int]$Pairs = 4,                # each pair runs both modes once -> 2*Pairs runs PER CONTEXT
     [string]$Kv = "",               # empty = preset models[0].kv      (Swift preset: int8)
     [string]$Drafter = "",          # empty = preset models[0].drafter (Swift preset: dflash2)
@@ -264,15 +269,21 @@ function Get-CounterDelta([string]$csvPath, [string]$col) {
     return Format-Inv ($vals[-1] - $vals[0]) "F0"
 }
 function Parse-BenchText([string]$path) {
-    $ttft = "NOT_PARSED"; $pf = "NOT_PARSED"; $dc = "NOT_PARSED"
-    if (-not (Test-Path -LiteralPath $path)) { return @($ttft, $pf, $dc) }
+    $ttft = "NOT_PARSED"; $pf = "NOT_PARSED"; $dc = "NOT_PARSED"; $gt = "NOT_PARSED"
+    if (-not (Test-Path -LiteralPath $path)) { return @($ttft, $pf, $dc, $gt) }
     $t = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
     if ($t) {
         $m = [regex]::Matches($t, "(?i)ttft[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)"); if ($m.Count) { $ttft = $m[$m.Count - 1].Groups[1].Value }
         $m = [regex]::Matches($t, "(?i)prefill[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)\s*tok"); if ($m.Count) { $pf = $m[$m.Count - 1].Groups[1].Value }
         $m = [regex]::Matches($t, "(?i)decode[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)\s*tok"); if ($m.Count) { $dc = $m[$m.Count - 1].Groups[1].Value }
+        # ACTUAL generated tokens (review fix #2): one match per decode run, the bench's
+        # own line "  run N <test> X tok/s, Y tokens" (bench_sessions.cpp:287). The prefill
+        # line prints "Y tokens, X t/s" (tokens FIRST) so it never matches this pattern.
+        # Sum = total tokens this invocation actually generated.
+        $m = [regex]::Matches($t, "(?i)tok/s,\s*([0-9]+)\s+tokens")
+        if ($m.Count) { $gt = 0; foreach ($x in $m) { $gt += [int]$x.Groups[1].Value } }
     }
-    return @($ttft, $pf, $dc)
+    return @($ttft, $pf, $dc, $gt)
 }
 
 # ---- per-run invocation ------------------------------------------------------
@@ -290,9 +301,13 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode, [int]$ctx) 
     $logsDir = Join-Path $runRoot "logs\$tag"
     New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
-    # preset-driven parameters, passed explicitly (no implicit engine defaults)
+    # preset-driven parameters, passed explicitly (no implicit engine defaults).
+    # No generation-length flag: the bench's decode length is its per-fixture kDecode
+    # (bench_common.hpp:114); the ACTUAL generated tokens are recorded per run in
+    # runs.csv gen_tokens (code review fix #2 - the old --max-new was an engine flag
+    # that never reached the bench's decode requests: bench_main.cpp does not parse it).
     $argList = @("--model", $Model, "--kv", $Kv, "--drafter", $Drafter, "--ple-io", $mode,
-                 "--max-context", "$ctx", "--max-new", "$MaxNew", "--spec", "$Spec")
+                 "--max-context", "$ctx", "--spec", "$Spec")
     if ($Seed -gt 0) { $argList += @("--seed", "$Seed") }
     if ($ExtraBenchArgs) { $argList += $ExtraBenchArgs }
     $argList += @("--logs", $logsDir)
@@ -354,9 +369,9 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode, [int]$ctx) 
     if ($status -ne "OK") { $script:Failures++ }
 
     $p = Parse-BenchText $stdout
-    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22}" -f `
+    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},{23}" -f `
         $pair, $orderInPair, $mode, $ctx, (Csv-Escape $tag), "fresh-process", (Csv-Escape $cacheState), $exitCode, (Csv-Escape $status), `
-        $p[0], $p[1], $p[2], `
+        $p[0], $p[1], $p[2], $p[3], `
         (Get-NumericPeak $samples 'process_working_set_bytes'), `
         (Get-NumericPeak $samples 'process_private_bytes'), `
         (Get-CounterDelta $samples 'process_page_faults_total'), `
@@ -382,7 +397,7 @@ foreach ($ctx in $Contexts) {
 
 # ---- outputs -----------------------------------------------------------------
 $runsCsv = Join-Path $runRoot "runs.csv"
-"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_tps,decode_tps,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
+"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_tps,decode_tps,gen_tokens,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
     Out-File -Encoding ascii $runsCsv
 $script:Rows | ForEach-Object { $_ | Out-File -Append -Encoding ascii $runsCsv }
 
@@ -395,7 +410,8 @@ $summary = Join-Path $runRoot "summary.md"
     "- preset: ``$Preset`` (single source of kv/drafter/spec/model; identity source unless -Model given)",
     "- preset parameters passed explicitly: --kv $Kv --drafter $Drafter --spec $Spec (no implicit engine defaults)",
     "- bench: ``$Bench``",
-    "- contexts: $ctxList (each <= preset max-context $($PresetCfg.maxContext)); --max-new $MaxNew --seed $Seed (identical in both modes; only --ple-io differs)",
+    "- contexts: $ctxList (each <= preset max-context $($PresetCfg.maxContext)); --seed $Seed (identical in both modes; only --ple-io differs)",
+    "- generation length: the bench's per-fixture kDecode (bench_common.hpp:114: conv 1200, struct 8192, prose 1200 tokens) - no CLI length flag exists for the bench; the ACTUAL generated token count of every run is recorded in runs.csv `gen_tokens` (NOT_PARSED when the output lacks the run lines)",
     "- ordering: balanced pairs PER CONTEXT (odd pairs direct->ram, even pairs ram->direct); one process at a time",
     "- process state: every run is a fresh process; OS file-cache state is NOT controlled and NEVER called cold",
     "- metric probe:",

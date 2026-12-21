@@ -8,6 +8,8 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  PASS: $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL: $1"; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# has_pair FILE FLAG VALUE - FLAG must be immediately followed by VALUE (consecutive lines)
+has_pair() { awk -v f="$2" -v v="$3" 'prev == f && $0 == v { found = 1 } { prev = $0 } END { exit found ? 0 : 1 }' "$1"; }
 
 TMP="$(mktemp -d /tmp/bench-sh-test.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
@@ -79,6 +81,33 @@ check "names the missing bench" "grep -q 'bench not found' '$TMP/case4.log'"
 
 echo "== case 5: no STQ model path anywhere in the bench scripts =="
 check "scripts contain no STQ model filename" "! grep -rE 'Qwen4-35B-A3B-STQ|STQ-2\.750bpw' scripts/bench-5070.sh scripts/bench-5070.bat"
+
+echo "== case 6: PACK keeps EVERY preset parameter (review fix #1) =="
+ARGS6="$TMP/case6.args"; LOG6="$TMP/case6.log"
+( PACK="$PACKFILE" BENCH="$STUB" STUB_ARGS_FILE="$ARGS6" BENCH_OUT_ROOT="$TMP/out6" bash scripts/bench-5070.sh ) >"$LOG6" 2>&1
+RC=$?
+check "exit code 0" "[ $RC -eq 0 ]"
+check "first token is --model (PACK path first)" "[ \"$(sed -n '2p' "$ARGS6")\" = '--model' ]"
+check "second token is the PACK path" "[ \"$(sed -n '3p' "$ARGS6")\" = '$PACKFILE' ]"
+# preset pairs that appear ONLY via the fix (run flags never pass these flags/values)
+check "preset gpu pair --gpu 0" "has_pair '$ARGS6' --gpu 0"
+check "preset max-context pair --max-context 131072" "has_pair '$ARGS6' --max-context 131072"
+check "preset max-running pair --max-running 1" "has_pair '$ARGS6' --max-running 1"
+check "preset spec pair --spec 8 (B4 still passes --spec 0 for spec-off)" "has_pair '$ARGS6' --spec 8"
+check "preset kv pair --kv int8" "has_pair '$ARGS6' --kv int8"
+check "preset drafter pair --drafter dflash2" "has_pair '$ARGS6' --drafter dflash2"
+check "preset ple-io pair --ple-io direct" "has_pair '$ARGS6' --ple-io direct"
+check "--config NOT used in PACK mode" "! grep -qx -- '--config' '$ARGS6'"
+check "run-level override still wins (B3 passes --kv nvfp4)" "grep -qx -- 'nvfp4' '$ARGS6'"
+check "model line records path-only override" "grep -q 'PACK-override (path only' '$LOG6'"
+
+echo "== case 7: preset missing -> early exit even WITH PACK (parameters source) =="
+ARGS7="$TMP/case7.args"; LOG7="$TMP/case7.log"
+( PACK="$PACKFILE" PRESET="$TMP/no-such-preset.json" BENCH="$STUB" STUB_ARGS_FILE="$ARGS7" bash scripts/bench-5070.sh ) >"$LOG7" 2>&1
+RC=$?
+check "exit code 1" "[ $RC -eq 1 ]"
+check "names the missing preset" "grep -q 'preset not found' '$LOG7'"
+check "no bench invocation happened" "[ ! -s '$ARGS7' ]"
 
 echo
 echo "test-bench-sh: $PASS passed, $FAIL failed"

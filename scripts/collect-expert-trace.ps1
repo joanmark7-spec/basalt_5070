@@ -2,9 +2,11 @@
 #
 # One authoritative endpoint: $ServerHost:$Port -> $BaseUrl is used for the TCP readiness check,
 # every HTTP request and the printed diagnostics. Nothing hardcodes another port. The serve port
-# flag is passed as --port <Port> (data/flags.toml: port, scope=server, default 8080) unless
-# ServeArgs already carries one - Port remains authoritative for $BaseUrl either way.
-# (The parameter is NOT named $Host: that is an automatic PowerShell variable Write-Host needs.)
+# flag is ALWAYS passed as --port <Port> (data/flags.toml: port, scope=server, default 8080) and
+# -Port is the SINGLE source of the port (code review fix #4): a ServeArgs entry of --port or
+# --port=N is a setup failure (exit 2), never a silent second source that could disagree with
+# $BaseUrl. (The parameter is NOT named $Host: that is an automatic PowerShell variable
+# Write-Host needs.)
 #
 # Only existing engine/server flags are used (verified in data/flags.toml):
 #   --expert-profile-save P        learned profile: saved on QUIT and every
@@ -20,8 +22,11 @@
 # JSON with a non-empty choice (content or tool_calls), and the trace artifacts (.prof, routing.bin)
 # exist at the end. Failures keep their exact response bodies and make the exit nonzero.
 #   * A workload that requires a tool call (w08) must return a REAL tool_call: non-empty
-#     tool_calls with function.name == the required tool and function.arguments that parse as
-#     JSON. Plain text (or a wrong tool name / non-JSON arguments) is a FAILURE, never a pass.
+#     tool_calls with function.name == the required tool, function.arguments a NON-EMPTY JSON
+#     STRING whose object carries a non-empty STRING path exactly equal to the workload's
+#     expectPath (C:/Windows/win.ini). Plain text, a wrong tool name, non-JSON / {} / empty
+#     string / number arguments, or a wrong path are FAILURES, never a pass
+#     (code review fix #3).
 #   * The .prof must be (re)written AT OR AFTER the START of the LAST workload - a profile
 #     saved earlier in the run does not reflect the final state and fails the experiment;
 #     bounded ping triggers force the periodic save to fire after the last workload.
@@ -144,7 +149,7 @@ $w = @(
     @{ id = "w07-refactor"; tools = $false; prompt =
         "Refactor this function for clarity without changing behavior; return code only.`n`n" +
         "def calc(xs):`n    t = 0`n    for x in xs:`n        if x > 0:`n            t = t + x * 2`n        else:`n            t = t + 1`n    return t" },
-    @{ id = "w08-tool-calling"; tools = $true; requireTool = "get_file_info"; prompt =
+    @{ id = "w08-tool-calling"; tools = $true; requireTool = "get_file_info"; expectPath = "C:/Windows/win.ini"; prompt =
         "Call the provided get_file_info tool for path C:/Windows/win.ini. Do not answer in text; use the tool." },
     @{ id = "w09-multistep-debug"; tools = $false; prompt =
         "A Windows service starts and exits with code 3. List a 4-step read-only diagnostic plan (no changes). Steps only." },
@@ -209,9 +214,16 @@ $argList = @("serve", $Model,
              "--expert-profile-save-every", "$SaveEveryMinutes",
              "--dump-routing", $saveRouting,
              "--stats")
-$hasPort = $false
-foreach ($a in $ServeArgs) { if ($a -eq "--port" -or $a -like "--port=*") { $hasPort = $true } }
-if (-not $hasPort) { $argList += @("--port", "$Port") }
+# Review fix #4: -Port is the SINGLE source of the port. A ServeArgs --port would give the
+# engine a port that can disagree with $BaseUrl (readiness check, every request, diagnostics),
+# so it is a setup failure (exit 2), never a silent override.
+foreach ($a in $ServeArgs) {
+    if ($a -eq "--port" -or $a -like "--port=*") {
+        Write-Host "ERROR: ServeArgs must not carry --port ('$a'); -Port is the single port source"
+        exit 2
+    }
+}
+$argList += @("--port", "$Port")
 if ($ServeArgs) { $argList += $ServeArgs }
 $argLine = ($argList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
 $cmdRecord = Join-Path $runDir "serve.command.txt"
@@ -250,6 +262,22 @@ if (-not $ready) {
 Write-Host "Server ready: pid $($p.Id) on $BaseUrl"
 
 # ---- workloads ---------------------------------------------------------------
+# Review fix #3: the w08 path argument must be a non-empty STRING exactly equal to the
+# expected path. Returns $null when valid, else the failure reason (never a silent pass:
+# {}, a missing member, an empty string, a number or a wrong value all fail).
+function Get-PathArgumentProblem([string]$argsRaw, [string]$expectedPath) {
+    try { $obj = $argsRaw | ConvertFrom-Json } catch { return "tool_call arguments are not valid JSON: $argsRaw" }
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) {
+        return "tool_call arguments are not a JSON object: $argsRaw"
+    }
+    $prop = $obj.PSObject.Properties['path']
+    if (-not $prop) { return "tool_call arguments have no 'path' member: $argsRaw" }
+    if ($prop.Value -isnot [string]) { return "tool_call path is not a string: $($prop.Value)" }
+    if ([string]::IsNullOrEmpty($prop.Value)) { return "tool_call path is an empty string" }
+    if ($prop.Value -cne $expectedPath) { return "tool_call path '$($prop.Value)' != required '$expectedPath'" }
+    return $null
+}
+
 $manifest = New-Object System.Collections.Generic.List[string]
 $failures = 0
 $i = 0
@@ -309,6 +337,11 @@ foreach ($wk in $w) {
                         $reason = "tool_call name '$toolName' != required '$($wk.requireTool)'"
                     } elseif (-not $toolArgsOk) {
                         $reason = "tool_call '$toolName' arguments are not valid JSON: $toolArgsRaw"
+                    } elseif ($wk.ContainsKey('expectPath') -and $wk.expectPath) {
+                        # review fix #3: a required path argument must be a non-empty string
+                        # with the exact expected value - {}, empty, number or wrong = FAIL
+                        $pathProblem = Get-PathArgumentProblem $toolArgsRaw $wk.expectPath
+                        if ($pathProblem) { $reason = $pathProblem } else { $completed = $true }
                     } else { $completed = $true }
                 } else {
                     if ($hasContent -or $hasTools) { $completed = $true }
@@ -317,14 +350,21 @@ foreach ($wk in $w) {
             }
         } catch { $reason = "invalid JSON: $($_.Exception.Message)" }
     }
-    $completedStr = "false"
-    if ($completed) { $completedStr = "true" }
-    $toolStr = "false"
-    if ($toolCalls) { $toolStr = "true" }
-    $reasonSafe = ($reason -replace '\\', '\\\\' -replace '"', "'")
-    $toolNameSafe = ($toolName -replace '\\', '\\\\' -replace '"', "'")
-    $manifest.Add(('{{"workload":"{0}","prompt_sha256":"{1}","http_status":{2},"completed":{3},"tool_calls":{4},"tool_name":"{5}","latency_ms":{6},"reason":"{7}","response":"http-{0}.json"}}' -f `
-        $id, $promptHash, $r.status, $completedStr, $toolStr, $toolNameSafe, $r.ms, $reasonSafe))
+    # Review fix #6: ONE serializer builds every manifest line (ordered hashtable ->
+    # ConvertTo-Json -Compress). No hand-escaped JSON: quotes and backslashes in reasons
+    # or tool names round-trip exactly, and each entry is guaranteed valid JSON.
+    $entry = [ordered]@{
+        workload      = "$id"
+        prompt_sha256 = "$promptHash"
+        http_status   = [int]$r.status
+        completed     = [bool]$completed
+        tool_calls    = [bool]$toolCalls
+        tool_name     = "$toolName"
+        latency_ms    = [int64]$r.ms
+        reason        = "$reason"
+        response      = "http-$id.json"
+    }
+    $manifest.Add(($entry | ConvertTo-Json -Compress))
     if (-not $completed) { $failures++ }
     Start-Sleep -Seconds 1
 }

@@ -2,7 +2,9 @@
 REM Qwen4-5070 Runtime - baseline matrix B1..B7, Windows.
 REM Target model identity: Swift-Qwen4-35B-A3B-NVFP4.basalt ONLY.
 REM   - default identity comes from presets\qwen4-5070.json (single source of truth);
-REM   - an externally supplied PACK= overrides it explicitly (never silently, never STQ).
+REM   - an externally supplied PACK= overrides only the model PATH - every other
+REM     parameter (gpu, kv, max-context, drafter, spec, ple-io, max-running) is
+REM     still read from the preset and passed explicitly (code review fix #1).
 REM Engine flag syntax (verified against src/program/bench_options.cpp for this revision):
 REM   basalt-bench (--model FILE | --config FILE) [options] [-- ENGINE ARGS...]
 REM   every unknown --flag is passed to the engine as given (--kv, --ple-io, --drafter, ...);
@@ -18,23 +20,46 @@ if not defined BENCH set "BENCH=bin\basalt-bench.exe"
 set "PRESET=presets\qwen4-5070.json"
 set "FAILURES=0"
 
-REM ---- model identity -------------------------------------------------------
-if defined PACK goto :pack_mode
+REM ---- preset parameters (read in BOTH modes: the parameter source) ---------
+REM Code review fix #1: PACK= overrides only the model path; gpu, kv, max-context,
+REM drafter, spec, ple-io and max-running always come from the preset.
 if not exist "%PRESET%" (
     echo ERROR: preset not found: %PRESET%
     exit /b 1
 )
-for /f "usebackq delims=" %%M in (`powershell -NoProfile -Command "$j=(Get-Content -Raw '%PRESET%' ^| ForEach-Object { $_ -replace '(?m)^\s*//.*$','' }) ^| ConvertFrom-Json; $m=$j.models[0].model; if (-not $m) { exit 1 }; [IO.Path]::GetFullPath((Join-Path (Split-Path '%PRESET%') $m))"`) do set "MODEL_PATH=%%M"
-if not defined MODEL_PATH (
+for /f "usebackq tokens=1-8 delims=|" %%A in (`powershell -NoProfile -Command "$j=(Get-Content -Raw '%PRESET%' ^| ForEach-Object { $_ -replace '(?m)^\s*//.*$','' }) ^| ConvertFrom-Json; $m=$j.models[0]; if (-not $m.model) { exit 1 }; @([IO.Path]::GetFullPath((Join-Path (Split-Path '%PRESET%') $m.model)), [string]$m.gpu, [string]$m.kv, [string]$m.'max-context', [string]$m.drafter, [string]$m.spec, [string]$m.'ple-io', [string]$m.'max-running') -join '|'"`) do (
+    set "P_MODEL=%%A"
+    set "P_GPU=%%B"
+    set "P_KV=%%C"
+    set "P_CTX=%%D"
+    set "P_DRAFTER=%%E"
+    set "P_SPEC=%%F"
+    set "P_PLE=%%G"
+    set "P_MR=%%H"
+)
+if not defined P_MODEL (
     echo ERROR: could not read the model path from %PRESET%
     exit /b 1
 )
-set "MODEL_MODE=preset (%PRESET%)"
+if not defined P_GPU goto :preset_bad
+if not defined P_KV goto :preset_bad
+if not defined P_CTX goto :preset_bad
+if not defined P_DRAFTER goto :preset_bad
+if not defined P_SPEC goto :preset_bad
+if not defined P_PLE goto :preset_bad
+if not defined P_MR goto :preset_bad
+if defined PACK (
+    set "MODEL_PATH=%PACK%"
+    set "MODEL_MODE=PACK-override (path only; parameters from %PRESET%)"
+) else (
+    set "MODEL_PATH=%P_MODEL%"
+    set "MODEL_MODE=preset (%PRESET%)"
+)
 goto :got_model
 
-:pack_mode
-set "MODEL_PATH=%PACK%"
-set "MODEL_MODE=PACK-override"
+:preset_bad
+echo ERROR: preset did not yield all 8 values - model gpu kv max-context drafter spec ple-io max-running - from %PRESET%
+exit /b 1
 
 :got_model
 if not exist "%MODEL_PATH%" (
@@ -59,7 +84,10 @@ if not exist "%OUTDIR%" (
 set "OUT=%OUTDIR%\bench-raw.log"
 
 if defined PACK (
-    set BENCH_GLOBAL=--model "%MODEL_PATH%"
+    REM review fix #1: PACK keeps the model path override but passes EVERY preset
+    REM parameter; run-level flags in :run override them by name, exactly as
+    REM --config mode does (merge_args -> set_arg, engine_session.cpp:437)
+    set BENCH_GLOBAL=--model "%MODEL_PATH%" --gpu %P_GPU% --kv %P_KV% --max-context %P_CTX% --drafter %P_DRAFTER% --spec %P_SPEC% --ple-io %P_PLE% --max-running %P_MR%
 ) else (
     set BENCH_GLOBAL=--config "%PRESET%"
 )

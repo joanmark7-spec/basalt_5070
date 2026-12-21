@@ -4,7 +4,8 @@
 # pre-existing server refusal (never touched), immediate-exit readiness failure,
 # artifact completeness, no-force-kill (server left running), unique run dirs,
 # explicit Swift-preset serve flags, .prof update-after-last-workload, and real
-# tool-call validation (wrong name / bad JSON args / plain text = FAIL).
+# tool-call validation (wrong name / bad JSON args / plain text / bad path = FAIL),
+# single-source port (ServeArgs --port = exit 2), and serializer-built manifest.
 $ErrorActionPreference = "Continue"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent $here)
@@ -131,6 +132,9 @@ Check "preset --max-running 1 explicit" (Test-ArgvPair $info "--max-running" "1"
 # review fix #4: real tool_call validated (name recorded)
 $w08_1 = @($manifest | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
 Check "w08 tool_name recorded as get_file_info" ($w08_1.tool_name -eq "get_file_info")
+# review fix #6: the raw manifest line comes from ConvertTo-Json (field names, no hand escaping)
+$raw1 = @(Get-Content -LiteralPath (Join-Path $rd "manifest.jsonl"))
+Check "manifest lines built by the serializer (raw tool_name field)" (@($raw1 | Where-Object { $_ -match '"tool_name":"get_file_info"' }).Count -ge 1)
 # review fix #3: .prof updated after the last workload
 Check "summary: profile updated after last workload: YES" ((Get-Content -LiteralPath (Join-Path $rd "summary.md") -Raw) -match "updated after last workload: YES")
 $listen = [regex]::Match($info, 'LISTEN (\d+)').Groups[1].Value
@@ -279,6 +283,13 @@ $w12 = @($m12 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
 Check "w08 NOT completed (bad args fail)" (-not $w12.completed)
 Check "reason records invalid JSON arguments" ($w12.reason -match "not valid JSON")
 Check "tool_name still get_file_info" ($w12.tool_name -eq "get_file_info")
+# review fix #6: embedded double quotes round-trip verbatim (the old hand-escaped
+# format turned them into single quotes); the line must still parse as JSON
+Check "reason keeps embedded double quotes verbatim" ($w12.reason -match 'not-json "quoted"')
+$raw12 = @(Get-Content -LiteralPath (Join-Path $d12 "manifest.jsonl") | Where-Object { $_.Trim() })
+$allJson = $true
+foreach ($ln in $raw12) { try { $null = $ln | ConvertFrom-Json } catch { $allJson = $false } }
+Check "every manifest line valid JSON despite embedded quotes" ($allJson)
 $pid12 = Read-Pid $d12
 if (Test-Tcp $p12) { Stop-Mock $pid12 }
 
@@ -294,6 +305,60 @@ Check "summary records NOT updated (NO)" ((Get-Content -LiteralPath (Join-Path $
 Check "stdout says updated: False" ($r.out -match "updated after last workload: False")
 $pid13 = Read-Pid $d13
 if (Test-Tcp $p13) { Stop-Mock $pid13 }
+
+Write-Host "== case 14: ServeArgs --port conflicts with -Port -> setup failure exit 2 (fix #4) =="
+$info14 = Join-Path $tmp "info14.txt"
+$r = Invoke-Trace @{
+    MOCK_MODE = "ok"; MOCK_INFO = $info14
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o14"), "-Port", "$($portBase + 14)",
+     "-ServeArgs", @("--port", "$($portBase + 15)"), "-SaveWaitSec", "5")
+Check-Out "exit code 2" ($r.code -eq 2) $r
+Check "message names the single port source" ($r.out -match "single port source")
+Check "refused before Starting (no serve process launched)" ($r.out -notmatch "Starting:")
+Check "mock never reached (no audit trail)" (-not (Test-Path -LiteralPath $info14))
+
+Write-Host "== case 15: w08 path argument empty string -> FAIL (fix #3) =="
+$p15 = $portBase + 15
+$r = Invoke-Trace @{
+    MOCK_MODE = "w08-path-empty"; MOCK_INFO = (Join-Path $tmp "info15.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o15"), "-Port", "$p15", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d15 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o15") -Directory)[0].FullName
+$m15 = @(Get-Content -LiteralPath (Join-Path $d15 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+$w15 = @($m15 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 NOT completed (empty path fails)" (-not $w15.completed)
+Check "reason records the empty path" ($w15.reason -match "empty string")
+Check "the other 9 workloads completed" (@($m15 | Where-Object { $_.workload -ne "w08-tool-calling" -and -not $_.completed }).Count -eq 0)
+$pid15 = Read-Pid $d15
+if (Test-Tcp $p15) { Stop-Mock $pid15 }
+
+Write-Host "== case 16: w08 path argument is a number -> FAIL (fix #3) =="
+$p16 = $portBase + 16
+$r = Invoke-Trace @{
+    MOCK_MODE = "w08-path-number"; MOCK_INFO = (Join-Path $tmp "info16.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o16"), "-Port", "$p16", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d16 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o16") -Directory)[0].FullName
+$m16 = @(Get-Content -LiteralPath (Join-Path $d16 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+$w16 = @($m16 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 NOT completed (numeric path fails)" (-not $w16.completed)
+Check "reason records the non-string path" ($w16.reason -match "not a string")
+$pid16 = Read-Pid $d16
+if (Test-Tcp $p16) { Stop-Mock $pid16 }
+
+Write-Host "== case 17: w08 arguments {} with no path member -> FAIL (fix #3) =="
+$p17 = $portBase + 17
+$r = Invoke-Trace @{
+    MOCK_MODE = "w08-path-emptyobj"; MOCK_INFO = (Join-Path $tmp "info17.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o17"), "-Port", "$p17", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d17 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o17") -Directory)[0].FullName
+$m17 = @(Get-Content -LiteralPath (Join-Path $d17 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+$w17 = @($m17 | Where-Object { $_.workload -eq "w08-tool-calling" })[0]
+Check "w08 NOT completed (missing path fails)" (-not $w17.completed)
+Check "reason records the missing path member" ($w17.reason -match "no 'path' member")
+$pid17 = Read-Pid $d17
+if (Test-Tcp $p17) { Stop-Mock $pid17 }
 
 # stop every server this test started (read pids BEFORE deleting their directories)
 Get-ChildItem -LiteralPath $tmp -Directory -ErrorAction SilentlyContinue | ForEach-Object {

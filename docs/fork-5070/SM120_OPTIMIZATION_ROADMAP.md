@@ -2,13 +2,13 @@
 
 **Цель (единственная):** максимальная стабильная end-to-end производительность `Swift-Qwen4-35B-A3B-NVFP4.basalt` на RTX 5070 12GB + i5-14600KF + 32GB, Windows 11, Claude Code. Метрики корректности — `SWIFT_MODEL_AUDIT.md` §2 (KLD-диапазоны) и tool-call тесты.
 **Статус:** Phase 1 = BLOCKED (файл на ПК), Phase 2 = выполнен (`GPU_AUDIT.md`), Phase 3–5 = протоколы готовы, **реализация заморожена до approval gate (§7).**
-**Суперседс:** целевая модель сменилась со STQ 2.75 на Swift NVFP4 — `BASELINE.md`/`AUDIT.md` stage-1 остаются историей; матрица B1–B7 переиспользуется с `PACK=Swift-…` (скрипты читают переменную `PACK`).
+**Суперседс:** целевая модель сменилась со STQ 2.75 на Swift NVFP4 — `BASELINE.md`/`AUDIT.md` stage-1 остаются историей; идентичность матрицы B1–B7 берётся из `presets/qwen4-5070.json` (только Swift), `PACK=` — явный override пути к тому же файлу (ремонт 2026-12-21).
 
 ## 1. Инфраструктура (уже в ветке, не пересоздавать)
 
 | Артефакт | Назначение |
 |---|---|
-| `presets/qwen4-5070.json` | стартовый профиль (сейчас указывает на STQ-пак — **кандидат на правку после approval**, §6) |
+| `presets/qwen4-5070.json` | стартовый профиль — **указывает на Swift-пак (исправлено в tooling-ремонте 2026-12-21)**; kv/ple-io/drafter ждут A/B (§6) |
 | `scripts/check-5070.*`, `bench-5070.*` | preflight + матрица замеров (B1–B7), `PACK=` переопределяет пак |
 | `scripts/verify-cpu.sh`, `tools/cpu-verify/` | CPU-верификация без CUDA (13/13 и 12/12 — PASS, stage 2) |
 | `cmake --workflow --preset qwen4-5070` | сборка `BASALT_MODELS=qwen4exp` + `BASALT_CPU_NO_AVX512=ON` |
@@ -64,7 +64,7 @@
 | Warm TTFT | measure | measure |
 | Prefill / Decode tok/s | measure | measure |
 | PLE read_us (встроенные статистики) | measure | n/a (нет чтений) |
-| RAM working set / пик | measure | measure |
+| RAM working set / пик (`ram_working_set_bytes`, ple-ab) | measure | measure |
 | VRAM | measure | measure |
 | Давление на память / пейджинг | measure | measure |
 | Стабильность (длинный контекст, сессии) | measure | measure |
@@ -86,7 +86,7 @@
 
 ## 6. Пресет — предлагаемые deltas (НЕ применены, ждут approval)
 
-Текущий `presets/qwen4-5070.json`: STQ-пак, `kv int8`, `max-context 131072`, `drafter dflash2`, `ple-io direct`, vision off. Предложение под Swift: путь → `models/Swift-Qwen4-35B-A3B-NVFP4.basalt`; `kv int8` (вендор); `ple-io` → по A/B (вендор: ram); `drafter` → по P3-замерам; vision off в базовом профиле (по ранее достигнутой договорённости); `max-context` — по фактическим замерам памяти. Каждый ключ сверить с `--help` на ПК.
+Текущий `presets/qwen4-5070.json` (после tooling-ремонта 2026-12-21): **Swift-пак** `../models/Swift-Qwen4-35B-A3B-NVFP4.basalt`, `kv int8`, `max-context 131072`, `drafter dflash2`, `spec 8`, `ple-io direct`, `max-running 1`, vision off — валидный v2-конфиг, принят `serve/config.py`. Остаётся после approval/A/B: `ple-io` → по замеру (вендор: ram); `drafter`/`spec` → по P3-замерам; `max-context` → по фактическим замерам памяти. Каждый ключ сверить с `--help` на ПК.
 
 ## 7. Approval gate — ОТЧЁТ ПЕРВОГО ЭТАПА (§16) и СТОП
 

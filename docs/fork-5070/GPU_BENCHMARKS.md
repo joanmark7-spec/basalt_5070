@@ -15,14 +15,14 @@
 | # | Шаг | Инструмент | Статус |
 |---|---|---|---|
 | 1 | Environment inventory | `scripts\env-inventory.bat` → `bench-results\env-inventory-*.txt` | NOT RUN (ПК) |
-| 2 | Верификация модели (имя/размер/SHA-256) | `scripts\verify-model.ps1` (пользователь) | **USER VERIFICATION PENDING** |
+| 2 | Верификация модели (имя/размер/SHA-256) | `scripts\verify-model.ps1` (пользователь; скрипт переписан и покрыт тестами — 19/19, SHA-сравнение только по `-ExpectedSha`, в этой задаче не требуется) | **USER VERIFICATION PENDING** |
 | 3 | Сборка | `cmake --workflow --preset qwen4-5070` | NOT RUN (ПК) |
 | 4 | Preflight железа | `scripts\check-5070.bat` | NOT RUN (ПК) |
 | 5 | CPU-верификация (если трогали CPU-части) | `scripts\verify-cpu.sh` (или cmake tools/cpu-verify на Windows) | PASS в песочнице (13/13, 12/12) |
-| 6 | Baseline-матрица (opорная точка вендора + варианты) | `scripts\bench-5070.bat` с `PACK=models\Swift-Qwen4-35B-A3B-NVFP4.basalt` | NOT RUN |
-| 7 | **PLE A/B (Stage 2)** | `scripts\ple-ab.ps1 -Model ...` | NOT RUN (скрипт готов) |
+| 6 | Baseline-матрица (opорная точка вендора + варианты) | `scripts\bench-5070.bat` (идентичность модели — из `presets\qwen4-5070.json`; `PACK=` — только если файл лежит не в `models\`) | NOT RUN |
+| 7 | **PLE A/B (Stage 2)** | `scripts\ple-ab.ps1 -Model ...` | NOT RUN (скрипт переписан + тесты 35/35 mock) |
 | 8 | Контексты 4K/16K/32K/64K/96K/128K | та же матрица с разным `--max-context`; только реально сгенерированные | NOT RUN |
-| 9 | Expert traces (Stage 3) | `scripts\collect-expert-trace.ps1 -Model ...` | NOT RUN (скрипт готов) |
+| 9 | Expert traces (Stage 3) | `scripts\collect-expert-trace.ps1 -Model ...` | NOT RUN (скрипт переписан + mock-тесты 37/37) |
 | 10 | Качество | `bin\basalt-bench --quality ...` → диапазон §0 | NOT RUN |
 | 11 | Behavioral набор (10 задач §8.5 спецификации) | фиксированные промпты через Claude Code/HTTP; оценка: корректность, tool selection/args, completion | NOT RUN |
 
@@ -38,11 +38,27 @@
 ```
 bench-results/
   env-inventory-*.txt            # шаг 1
-  ple-ab/results.csv + *.raw.log + *-sampler.csv   # шаг 7 (Stage 2)
-  expert-trace/<stamp>/{swift-expert.prof, routing.bin, serve.log, http-*.json}  # шаг 9
+  ple-ab/<stamp>-ple-ab/
+    runs.csv, summary.md, metric-probe.txt          # шаг 7 (Stage 2): метрики + словарь единиц
+    <tag>/{command,stdout,stderr,samples}.txt       # по каждому прогону (4 файла)
+  expert-trace/<stamp>/          # шаг 9
+    manifest.jsonl, summary.md, serve.command.txt, server.pid.txt
+    swift-expert.prof, routing.bin, serve.log, http-*.json
   baseline/*.raw.log             # шаг 6, 8, 10
   GPU_BENCHMARKS-RESULTS.md      # сводная таблица (заполняется по факту)
 ```
+
+## 3а. Ремонт инструментов (2026-12-21 статус: выполнено статически/mock-тестами)
+
+Все перечисленные скрипты переписаны в рамках tooling-ремонта; проверено **в песочнице без GPU**:
+
+- `bench-5070.{bat,sh}` + `presets/qwen4-5070.json` — STQ убран, идентичность = только Swift из пресета; `PACK` — явный override; тесты: `test-bench-sh.sh` **21/21 PASS**, shellcheck чист; `.bat`-аналог `test-bench-bat.bat` **NOT RUN (нет cmd.exe в песочнице)** — выполнить на ПК.
+- `ple-ab.ps1` — валидные счётчики Windows, метрики с единицами, сбалансированные пары, уникальные каталоги; тесты **35/35 PASS** (mock-движок).
+- `collect-expert-trace.ps1` — единый BaseUrl/порт, честная обработка HTTP-ошибок, 10 фиксированных workload'ов, graceful-shutdown политика; тесты **37/37 PASS** (mock-HTTP-сервер, включая 400/500/bad-JSON/timeout/early-exit/занятый порт).
+- `verify-model.ps1` — EXISTS/размер/SHA без выдуманных PASS; `env-inventory.bat`, `check-5070.bat` — явные FOUND/NOT FOUND; `test-ps1-syntax.ps1` **19/19 PASS** (AST-парс всех .ps1 + smoke verify-model).
+- `tools/analyze_expert_profile.py` — валидация .prof по нативному ридеру, строгий парсер routing.bin, compare с effective-K; **30/30 unittest PASS** + нативный round-trip **7/7 PASS** (g++-харнесс из верbatim-извлечения `expert_cache.cpp`: байтовый паритет писателя, приём Python-профилей нативным ридером, отказ от битых файлов).
+
+**Всё ещё требуется ПК:** запуск `.bat` в cmd.exe, реальные прогоны B1–B7/PLE A/B/trace-сбора, сборка CUDA, `--quality`-ворота. Фиктивные результаты запрещены.
 
 ## 4. Отчёт
 

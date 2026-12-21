@@ -1,0 +1,225 @@
+# scripts/tests/test-trace.ps1 - deterministic tests for scripts/collect-expert-trace.ps1
+# using the mock basalt server (no model, no GPU). Covers: configurable port + endpoint
+# consistency, argv quoting (spaces), HTTP 400/500/badjson/empty/timeout handling,
+# pre-existing server refusal (never touched), immediate-exit readiness failure,
+# artifact completeness, no-force-kill (server left running), unique run dirs.
+$ErrorActionPreference = "Continue"
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent (Split-Path -Parent $here)
+Set-Location $repo
+$pass = 0; $fail = 0
+$cleanupPids = @()
+function Ok([string]$m)  { $script:pass++; Write-Host "  PASS: $m" }
+function Bad([string]$m) { $script:fail++; Write-Host "  FAIL: $m" }
+function Check([string]$m, [bool]$c) { if ($c) { Ok $m } else { Bad $m } }
+function Check-Out([string]$m, [bool]$c, [hashtable]$r) { if ($c) { Ok $m } else { Bad $m; Write-Host "---- child output ----"; Write-Host $r.out; Write-Host "----------------------" } }
+
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("trace-test-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+# engine copy in a directory with spaces
+$engDir = Join-Path $tmp "engine dir (spaced)"
+New-Item -ItemType Directory -Force -Path $engDir | Out-Null
+Copy-Item (Join-Path $here "stub-basalt.sh") $engDir
+Copy-Item (Join-Path $here "mock-basalt-server.py") $engDir
+$stub = Join-Path $engDir "stub-basalt.sh"
+& chmod +x $stub
+
+$modelDir = Join-Path $tmp "model dir (test)"
+New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+$model = Join-Path $modelDir "Swift dummy.basalt"
+Set-Content -LiteralPath $model -Value "not a real model" -Encoding ascii
+
+function Q([string]$s) { return "'" + ($s -replace "'", "''") + "'" }
+# Builds `& script ... ; exit $LASTEXITCODE` for pwsh -Command:
+#  - parameter NAMES must be unquoted tokens, values always quoted;
+#  - [string[]] params must be one array literal @('a','b') - space-separated values bind as ONE element.
+function Build-Cmd([string]$scriptPath, [string[]]$argz) {
+    $parts = @("&", (Q $scriptPath))
+    $arrayParams = @("-ServeArgs", "-ExtraBenchArgs")
+    $i = 0
+    while ($i -lt $argz.Count) {
+        $a = $argz[$i]
+        if ($a -match '^-[A-Za-z][A-Za-z0-9]*$') {
+            $vals = @(); $j = $i + 1
+            while ($j -lt $argz.Count -and ($argz[$j] -notmatch '^-[A-Za-z][A-Za-z0-9]*$')) { $vals += $argz[$j]; $j++ }
+            if ($arrayParams -contains $a) {
+                $parts += ($a + " @(" + (($vals | ForEach-Object { Q $_ }) -join ",") + ")")
+            } else {
+                $parts += $a
+                foreach ($v in $vals) { $parts += (Q $v) }
+            }
+            $i = $j
+        } else {
+            $parts += (Q $a); $i++
+        }
+    }
+    return (($parts -join " ") + "; exit `$LASTEXITCODE")
+}
+function Invoke-Trace([hashtable]$env2, [object[]]$argz) {
+    # comma lists do not unroll nested arrays: a nested @(...) would be string-joined with spaces
+    $argz = @($argz | ForEach-Object { $_ })
+    $saved = @{}
+    foreach ($k in $env2.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, "$($env2[$k])") }
+    try {
+        $cmd = Build-Cmd (Join-Path $repo "scripts/collect-expert-trace.ps1") $argz
+        Write-Host "child-cmd: $cmd"
+        $out = & pwsh -NoProfile -Command $cmd 2>&1 | Out-String
+        return @{ code = $LASTEXITCODE; out = $out }
+    } finally {
+        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+    }
+}
+function Test-Tcp([int]$port) {
+    try { $c = New-Object System.Net.Sockets.TcpClient; $c.Connect("127.0.0.1", $port); $ok = $c.Connected; $c.Close(); return $ok } catch { return $false }
+}
+function Read-Pid([string]$runDir) {
+    $f = Join-Path $runDir "server.pid.txt"
+    if (-not (Test-Path -LiteralPath $f)) { return 0 }
+    if ((Get-Content -LiteralPath $f -Raw) -match 'server pid:\s*(\d+)') { return [int]$Matches[1] }
+    return 0
+}
+function Stop-Mock([int]$pid2) {
+    if ($pid2 -gt 0) { try { Stop-Process -Id $pid2 -Force -ErrorAction Stop } catch { } }
+}
+
+$portBase = Get-Random -Minimum 18000 -Maximum 18900   # random: stale mocks from earlier runs must not collide
+
+Write-Host "== case 1: happy path (ok) - exit 0, traces, endpoint consistency, server LEFT RUNNING =="
+$p1 = $portBase + 1
+$info1 = Join-Path $tmp "info1.txt"
+$r = Invoke-Trace @{
+    MOCK_MODE = "ok"; MOCK_INFO = $info1
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "trace out"), "-Port", "$p1",
+     "-ServeArgs", @("--custom-note", "hello world"))
+Check "exit code 0" ($r.code -eq 0)
+Check "printed authoritative endpoint" ($r.out -match "http://127.0.0.1:$p1")
+$dirs = @(Get-ChildItem -LiteralPath (Join-Path $tmp "trace out") -Directory)
+Check "one run directory" ($dirs.Count -eq 1)
+$rd = $dirs[0].FullName
+$manifest = @(Get-Content -LiteralPath (Join-Path $rd "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+Check "10 workloads recorded" ($manifest.Count -eq 10)
+Check "all workloads completed" (@($manifest | Where-Object { -not $_.completed }).Count -eq 0)
+Check "prompt hashes present (64 hex)" (@($manifest | Where-Object { $_.prompt_sha256 -match '^[0-9a-f]{64}$' }).Count -eq 10)
+Check "tool_calls seen for w08" (@($manifest | Where-Object { $_.workload -eq "w08-tool-calling" -and $_.tool_calls }).Count -eq 1)
+Check "prof artifact present" (Test-Path -LiteralPath (Join-Path $rd "swift-expert.prof"))
+Check "routing artifact present" ((Test-Path -LiteralPath (Join-Path $rd "routing.bin")) -and ((Get-Item (Join-Path $rd "routing.bin")).Length -gt 0))
+Check "summary.md present" (Test-Path -LiteralPath (Join-Path $rd "summary.md"))
+Check "serve.command.txt records --port" ((Get-Content -LiteralPath (Join-Path $rd "serve.command.txt") -Raw) -match "--port\s+$p1")
+$info = Get-Content -LiteralPath $info1 -Raw
+Check "mock argv received model path with spaces as ONE token" ($info -match ("ARGV " + [regex]::Escape($model)))
+Check-Out "mock argv received 'hello world' as ONE token" ($info -match "ARGV hello world") @{out = $info}
+$listen = [regex]::Match($info, 'LISTEN (\d+)').Groups[1].Value
+$reqHost = [regex]::Match($info, 'Host=127\.0\.0\.1:(\d+)').Groups[1].Value
+Check "readiness port == request port ($listen vs $reqHost)" ($listen -eq "$p1" -and $reqHost -eq "$p1")
+$serverPid = Read-Pid $rd
+Check "server pid recorded" ($serverPid -gt 0)
+Check "server LEFT RUNNING after script (no force-kill)" (Test-Tcp $p1)
+Stop-Mock $serverPid
+$cleanupPids += $serverPid
+
+Write-Host "== case 2: pre-existing server on the port -> refused, never touched =="
+$p2 = $portBase + 2
+$info2 = Join-Path $tmp "info2.txt"
+$pre = Start-Process -FilePath "python3" -ArgumentList ((Join-Path $here "mock-basalt-server.py") + " --port $p2") `
+       -RedirectStandardOutput (Join-Path $tmp "pre.log") -RedirectStandardError (Join-Path $tmp "pre.err.log") -PassThru -NoNewWindow
+$env:MOCK_MODE = "ok"; $env:MOCK_INFO = $info2
+$waited = 0
+while (-not (Test-Tcp $p2) -and $waited -lt 20) { Start-Sleep -Milliseconds 500; $waited++ }
+$cleanupPids += $pre.Id
+$r = Invoke-Trace @{
+    MOCK_MODE = "ok"; MOCK_INFO = $info2
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o2"), "-Port", "$p2")
+Check "exit code 2" ($r.code -eq 2)
+Check "message says already listens" ($r.out -match "already listens")
+$pre.Refresh()
+Check "pre-existing server NOT killed" (-not $pre.HasExited)
+Stop-Mock $pre.Id
+
+Write-Host "== case 3: HTTP 400 -> failure, body preserved =="
+$p3 = $portBase + 3
+$r = Invoke-Trace @{
+    MOCK_MODE = "http400"; MOCK_INFO = (Join-Path $tmp "info3.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o3"), "-Port", "$p3", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d3 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o3") -Directory)[0].FullName
+$m3 = @(Get-Content -LiteralPath (Join-Path $d3 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+Check "no workload completed" (@($m3 | Where-Object { $_.completed }).Count -eq 0)
+Check "reason records HTTP 400" ($m3[0].reason -match "HTTP 400")
+Check "error body preserved" ((Get-Content -LiteralPath (Join-Path $d3 "http-w01-cpp-inspect.json") -Raw) -match "bad request mock")
+
+Write-Host "== case 4: HTTP 500 -> failure =="
+$p4 = $portBase + 4
+$r = Invoke-Trace @{
+    MOCK_MODE = "http500"; MOCK_INFO = (Join-Path $tmp "info4.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o4"), "-Port", "$p4", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d4 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o4") -Directory)[0].FullName
+$m4 = @(Get-Content -LiteralPath (Join-Path $d4 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+Check "reason records HTTP 500" ($m4[0].reason -match "HTTP 500")
+
+Write-Host "== case 5: invalid JSON -> failure =="
+$p5 = $portBase + 5
+$r = Invoke-Trace @{
+    MOCK_MODE = "badjson"; MOCK_INFO = (Join-Path $tmp "info5.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o5"), "-Port", "$p5", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d5 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o5") -Directory)[0].FullName
+$m5 = @(Get-Content -LiteralPath (Join-Path $d5 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+Check "reason records invalid JSON" ($m5[0].reason -match "invalid JSON")
+
+Write-Host "== case 6: empty body -> failure =="
+$p6 = $portBase + 6
+$r = Invoke-Trace @{
+    MOCK_MODE = "empty"; MOCK_INFO = (Join-Path $tmp "info6.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o6"), "-Port", "$p6", "-SaveWaitSec", "5")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d6 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o6") -Directory)[0].FullName
+$m6 = @(Get-Content -LiteralPath (Join-Path $d6 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+Check "reason records empty body" ($m6[0].reason -match "empty response body")
+
+Write-Host "== case 7: request timeout -> failure (slow mock) =="
+$p7 = $portBase + 7
+$r = Invoke-Trace @{
+    MOCK_MODE = "slow"; MOCK_INFO = (Join-Path $tmp "info7.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o7"), "-Port", "$p7",
+     "-HttpTimeoutSec", "2", "-SaveWaitSec", "3")
+Check-Out "exit code 1" ($r.code -eq 1) $r
+$d7 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o7") -Directory)[0].FullName
+$m7 = @(Get-Content -LiteralPath (Join-Path $d7 "manifest.jsonl") | ForEach-Object { $_ | ConvertFrom-Json })
+Check "no workload completed under timeout" (@($m7 | Where-Object { $_.completed }).Count -eq 0)
+$pre7 = [regex]::Match((Get-Content -LiteralPath (Join-Path $d7 "server.pid.txt") -Raw), 'server pid:\s*(\d+)').Groups[1].Value
+if ($pre7) { Stop-Mock ([int]$pre7) }   # our own mock from this case
+
+Write-Host "== case 8: server exits immediately -> readiness failure exit 3, no hang =="
+$p8 = $portBase + 8
+$r = Invoke-Trace @{
+    MOCK_MODE = "exit-now"; MOCK_INFO = (Join-Path $tmp "info8.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o8"), "-Port", "$p8", "-ReadyTimeoutSec", "15")
+Check "exit code 3" ($r.code -eq 3)
+Check "message names early exit" ($r.out -match "exited with code")
+
+Write-Host "== case 9: ok-late - save-wait loop produces the profile via trigger request =="
+$p9 = $portBase + 9
+$r = Invoke-Trace @{
+    MOCK_MODE = "ok-late"; MOCK_INFO = (Join-Path $tmp "info9.txt")
+} @("-Model", $model, "-Basalt", $stub, "-OutRoot", (Join-Path $tmp "o9"), "-Port", "$p9", "-SaveWaitSec", "30")
+Check "exit code 0" ($r.code -eq 0)
+$d9 = @(Get-ChildItem -LiteralPath (Join-Path $tmp "o9") -Directory)[0].FullName
+Check "profile produced by trigger loop" (Test-Path -LiteralPath (Join-Path $d9 "swift-expert.prof"))
+Check "summary reports trigger requests" ((Get-Content -LiteralPath (Join-Path $d9 "summary.md") -Raw) -match "save-trigger requests sent: [1-9]")
+$pid9 = Read-Pid $d9
+Check "server still running after ok-late" (Test-Tcp $p9)
+Stop-Mock $pid9
+
+# stop every server this test started (read pids BEFORE deleting their directories)
+Get-ChildItem -LiteralPath $tmp -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $_.FullName -Filter "server.pid.txt" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        $txt = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+        if ($txt -match 'server pid:\s*(\d+)') { Stop-Mock ([int]$Matches[1]) }
+    }
+}
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+Write-Host ""
+Write-Host "test-trace: $pass passed, $fail failed"
+if ($fail -gt 0) { exit 1 } else { exit 0 }

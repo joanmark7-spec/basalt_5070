@@ -11,9 +11,11 @@
 
 **Expert cache (R4)** — `src/core/expert_cache.cpp`: `expert_hit_run`-хук (`token_path.cpp:112`), счётчики hits/lookups → строка `R4 expert-cache hits` в отчёте; `pcie experts` = доля экспертов, прочитанных с SSD по топологии PCIe (≥16384 байт).
 
-**Профиль приоритетов (.prof)** — формат CONFIRMED (`src/core/expert_cache.cpp:18-165`):
+**Профиль приоритетов (.prof)** — формат CONFIRMED (`src/core/expert_cache.cpp:18-167`, тест `tests/core/expert_profile_save_test.cpp`):
 - header: `u32 version, u32 n_layers, u32 n_expert, u32 slots, u32 n_ranked` (LE);
-- body: `n_ranked × (u16 layer, u16 expert)`, ранг 0 = высший приоритет.
+- body: `n_ranked × (u16 layer, u16 expert)`, ранг 0 = высший приоритет;
+- **писатель** ставит `slots = n_ranked = ranked.size()` и дописывает хвостовую таблицу `n_layers*n_expert × i32` (`table[layer*ne+expert] = rank`, иначе `-1`);
+- **читатель** принимает файл при `version` (читает и игнорирует), `n_ranked ≤ slots`, `n_ranked ≤ nl*ne`, пары в диапазоне без дублей; хвостовые байты без полной таблицы — предупреждение, обрезанные пары/битая таблица — отказ. Shipped-файлы `data/profiles/*.prof` — пары без таблицы (валидны).
 - Запись: `--expert-profile-save <file>` (+ `--expert-profile-save-every <N>`) — периодически, атомарно (tmp+rename) в `serve/tier_profile.cpp:9-24` → `core::write_expert_profile`.
 - Чтение: при старте serve та же `--expert-profile-save`-файл перегружается как prior (`load/model.cpp:96-106`); явный вход — generic-флаг `--expert-profile <file>` (`o.expert_profile`).
 - Комбинация prior+heat: `rank_learned_profile` (`expert_cache.cpp:105+`) — stable_sort по heat с учётом prior-ранга и resident-маски.
@@ -25,11 +27,12 @@
 
 ## 2. План сбора (скрипт: `scripts\collect-expert-trace.ps1`)
 
-1. Прогоны последовательные, `--max-running 1`, один сервер; три фиксированных workload'а (coding / debugging / system-planning) — одинаковые в каждой сессии.
-2. Флаги на сервер: `--expert-profile-save` (+every 30 c) для .prof-снапшотов, `--dump-routing routing.bin` для частот/дистанций, `--stats` в лог.
-3. Порт подтверждается `serve --help` перед прогоном (правило: не выдумывать флаги) → передаётся через `-ServeArgs`.
-4. Затем: `tools/analyze_expert_profile.py prof|routing|report` → таблицы частот, per-layer топ-эксперты, mean reuse distance, покрытие R4/PCIe.
-5. Рабочие нагрузки A/B для сравнения стратегий: один и тот же behavioral-набор (10 задач) + фиксированные промпты — идентичные параметры в обеих ветвях.
+1. Прогоны последовательные, `--max-running 1`, один сервер; **10 фиксированных workload'ов** `w01-cpp-inspect … w10-perf-analysis` (C++/CUDA/Python/навигация по репо/сборка/PowerShell/refactor/tool-calling/многошаговый/perf — ограничены, read-only, одинаковы в каждой сессии; w08 отправляет tools JSON).
+2. Флаги на сервер (из `data/flags.toml`): `--expert-profile-save <prof>` + `--expert-profile-save-every N` — **N в МИНУТАХ**, снапшоты делаются на QUIT и *между запросами*; скрипт поэтому шлёт ограниченные ping-запросы и ждёт появления `.prof` (poll), **никогда не убивает** сервер ради flush; `--dump-routing routing.bin`, `--stats`, `--max-running 1`, `--port`.
+3. Порт/адрес: один параметр `-Port` (дефолт 8080 — `server.port`, flags.toml:500) → единый `BaseUrl` для TCP-предпроверки, readiness-петли и ВСЕХ HTTP-запросов (захардкоженных 8080 нет); занятый порт → exit 2 без касания чужого процесса. Доп. флаги — через `-ServeArgs` (параметр-массив, пробелы сохраняются).
+4. Exit-коды: 0 = все 10 workload'ов завершены и оба артефакта (`.prof`, непустой `routing.bin`) получены; 1 = провал workload/артефакта (тела ответов сохраняются в `http-*.json`, причина — в `manifest.jsonl`); 2 = setup; 3 = readiness (сервер оставлен работать, PID + инструкция вручную).
+5. Затем: `tools/analyze_expert_profile.py prof|routing|report` → таблицы частот, per-layer топ-эксперты, mean reuse distance, валидация record'ов.
+6. Рабочие нагрузки A/B для сравнения стратегий: один и тот же behavioral-набор (10 задач) + фиксированные промпты — идентичные параметры в обеих ветвях.
 
 ## 3. Экспериментальный профиль (только существующий механизм, с откатом)
 
@@ -50,7 +53,7 @@
 |---|---|
 | Механизмы SwapRanker/cache/profile/dump | CONFIRMED (source, §1) |
 | Формат .prof и routing record | CONFIRMED (source, §1) |
-| Скрипты сбора + анализатор | READY (`scripts\collect-expert-trace.ps1`, `tools/analyze_expert_profile.py`) |
+| Скрипты сбора + анализатор | READY — переписаны и покрыты тестами: `collect-expert-trace.ps1` mock **37/37 PASS**, анализатор unittest **30/30** + нативный round-trip **7/7 PASS** (границы самих прогонов на ПК — NOT RUN) |
 | Сбор traces на coding/debugging/system | **BLOCKED — модель USER VERIFICATION PENDING** |
 | Анализ частот/miss/reuse/PCIe | NOT RUN (ждёт traces) |
 | Экспериментальный профиль + A/B | NOT RUN (ждёт traces; механизм = существующий) |

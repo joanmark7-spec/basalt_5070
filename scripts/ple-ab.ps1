@@ -1,106 +1,330 @@
-# scripts\ple-ab.ps1 - Stage 2: mandatory PLE IQ4_NL Direct vs RAM A/B harness.
-# Sequential GPU runs only; identical parameters in both branches; raw logs preserved.
-# Uses ONLY existing runtime flags (--ple-io direct|ram confirmed in src/models/qwen4exp/cli/options.cpp:78).
-# Does NOT modify PLE source. If the model is missing it exits BLOCKED - no substitute model, no fake results.
+# scripts/ple-ab.ps1 - Stage 2: PLE IQ4_NL Direct vs RAM A/B harness (repaired 2026-12-21).
 #
-# Usage:
-#   powershell -ExecutionPolicy Bypass -File scripts\ple-ab.ps1 -Model models\Swift-Qwen4-35B-A3B-NVFP4.basalt
-# Metrics collected per run: engine/bench raw output, VRAM+GPU util (nvidia-smi 1 s), RAM/commit/page-faults/
-# disk-read (Get-Counter 1 s). TTFT/prefill/decode are parsed from raw output when present (regex best-effort;
-# unparsed fields stay "SEE_RAW"). Cold = first runs of a fresh process; warm = subsequent runs. Windows file
-# cache is NOT cleared destructively - cold here means process-cold, documented as such.
+# Design rules (docs/fork-5070/GPU_BENCHMARKS.md is the protocol):
+#   * Balanced PAIRED ordering: pair1 direct->ram, pair2 ram->direct, pair3 direct->ram, ...
+#     so Windows file-cache warming cannot systematically favour the second mode.
+#   * Every run is a FRESH bench process. Labels say "first-run"/"repeat-run"; this script NEVER
+#     claims a cold OS file cache (that state is not established here) and never clears caches.
+#   * Identical parameters within a pair: model, context, max-new, spec, seed, kv; only --ple-io differs.
+#   * Unique experiment directory: raw stdout, raw stderr, exact command, per-run engine logs
+#     (--logs), sample CSVs, runs.csv, summary.md. Nothing is overwritten.
+#   * Metrics: UNAVAILABLE (counter missing) and NOT_PARSED (text absent) and 0 (real zero) are
+#     three distinct values. Failed runs never become zeros. Nonzero exit if any required run fails.
+#
+# Metric dictionary (source / unit / scope / interval / limits):
+#   process_working_set_bytes     Win32_Process.WorkingSetSize summed over the bench process tree
+#                                / bytes / this experiment's processes / 1 s / CIM class (locale-free);
+#                                bench spawns the engine as a child, the tree is followed by ParentProcessId
+#   process_private_bytes         Win32_Process.PrivatePageCount (same tree) / bytes / 1 s / commit, not RAM
+#   process_page_faults_total     Win32_PerfRawData_PerfProc_Process.PageFaults (cumulative; delta reported)
+#                                / faults / this experiment's processes / 1 s / includes SOFT faults -
+#                                NOT the hard-fault metric; UNAVAILABLE if the perf class is missing
+#   system_commit_used_bytes      Win32_OperatingSystem (TotalVirtual - FreeVirtual) * 1024 / bytes /
+#                                SYSTEM-WIDE / 1 s / locale-free CIM
+#   system_available_ram_bytes    Win32_OperatingSystem.FreePhysicalMemory * 1024 / bytes / SYSTEM-WIDE / 1 s
+#   system_page_reads_per_sec     Get-Counter '\Memory\Page Reads/sec' (fallback '\Memory\Pages Input/sec')
+#                                / events per second / SYSTEM-WIDE / 1 s / hard-fault SERVICING DISK proxy;
+#                                English counter names may be missing on localized Windows -> UNAVAILABLE;
+#                                NOT process page faults and NOT disk throughput
+#   disk_read_bytes_per_sec_system Get-Counter '\PhysicalDisk(_Total)\Bytes Read/sec' (fallback '*')
+#                                / bytes per second / SYSTEM-WIDE (NOT basalt-specific) / 1 s /
+#                                rate counter, cooked value; localized names -> UNAVAILABLE
+#   gpu_mem_used_mib, gpu_util_percent  nvidia-smi query / MiB, percent / GPU 0 / 1 s / needs nvidia-smi
+#   ttft_ms, prefill_tps, decode_tps     parsed from bench stdout (regex best-effort) /
+#                                ms, tok/s, tok/s / per run / NOT_PARSED when the output lacks them
 param(
-    [Parameter(Mandatory=$true)][string]$Model,
+    [string]$Model = "",            # empty = take presets/qwen4-5070.json models[0].model (single source)
     [string]$Bench = "bin\basalt-bench.exe",
+    [string]$Preset = "presets\qwen4-5070.json",
     [string]$OutRoot = "bench-results\ple-ab",
     [int]$Context = 8192,
     [int]$MaxNew = 512,
-    [int]$ColdRuns = 3,
-    [int]$WarmRuns = 5,
-    [string]$ExtraBenchArgs = ""
+    [int]$Pairs = 4,                # each pair runs both modes once -> 2*Pairs runs
+    [int]$Spec = 8,
+    [int]$Seed = 1,                 # fixed seed: identical sampled fixtures in both branches (0 = omit)
+    [string[]]$ExtraBenchArgs = @()
 )
 $ErrorActionPreference = "Continue"
+# Relative paths (preset, model, bench, OutRoot) resolve against the repo root regardless of CWD.
+if ($PSScriptRoot) { Set-Location (Split-Path -Parent $PSScriptRoot) }
+$script:MetricProbe = @{}
+
+function Resolve-DefaultModel([string]$presetPath) {
+    if (-not (Test-Path -LiteralPath $presetPath)) { throw "preset not found: $presetPath" }
+    $text = Get-Content -LiteralPath $presetPath -Raw -Encoding UTF8
+    $text = ($text -split "`n" | ForEach-Object { if ($_ -match '^\s*//') { '' } else { $_ } }) -join "`n"
+    $j = $text | ConvertFrom-Json
+    $m = $j.models[0].model
+    if (-not $m) { throw "preset $presetPath has models[0].model" }
+    $base = Split-Path -Parent (Resolve-Path -LiteralPath $presetPath)
+    return [IO.Path]::GetFullPath((Join-Path $base $m))
+}
+
+# ---- setup guards (exit 2) ---------------------------------------------------
+if (-not $Model) {
+    try { $Model = Resolve-DefaultModel $Preset }
+    catch { Write-Host "STATUS: SETUP FAILED - $($_.Exception.Message)"; exit 2 }
+}
+$Model = [IO.Path]::GetFullPath($Model)
 if (-not (Test-Path -LiteralPath $Model)) {
-    Write-Host "STATUS: BLOCKED - model not found: $Model (USER VERIFICATION PENDING until scripts\verify-model.ps1 passes)"
+    Write-Host "STATUS: BLOCKED - model not found: $Model (identity from preset $Preset; USER VERIFICATION PENDING until scripts\verify-model.ps1 passes)"
     exit 2
 }
 if (-not (Test-Path -LiteralPath $Bench)) {
     Write-Host "STATUS: BLOCKED - bench binary not found: $Bench (build first: cmake --workflow --preset qwen4-5070)"
     exit 2
 }
-New-Item -ItemType Directory -Force -Path $OutRoot | Out-Null
-$csv = Join-Path $OutRoot "results.csv"
-"mode,run,kind,ttft_ms,prefill_tps,decode_tps,vram_peak_mb,ram_peak_mb,commit_peak_mb,pages_input_peak,disk_read_mb_peak,raw_log,sampler_csv" | Out-File -Encoding ascii $csv
 
-function Start-Sampler([string]$Tag) {
-    $csvPath = Join-Path $OutRoot "$Tag-sampler.csv"
-    $job = Start-Job -ScriptBlock {
-        param($csvPath)
-        "timestamp,gpu_mem_mb,gpu_util,ram_ws_mb,commit_mb,pages_input_per_s,disk_read_bps" | Out-File -Encoding ascii $csvPath
-        $deadline = (Get-Date).AddHours(2)
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$runRoot = Join-Path $OutRoot "$stamp-pleab"
+$n = 1
+while (Test-Path -LiteralPath $runRoot) { $runRoot = Join-Path $OutRoot ("{0}-pleab-{1}" -f $stamp, $n); $n++ }
+New-Item -ItemType Directory -Force -Path $runRoot | Out-Null
+
+# ---- metric availability probe (recorded; drives UNAVAILABLE, never 0) -------
+function Probe-Counter([string]$path) {
+    try { $null = Get-Counter -Counter $path -ErrorAction Stop; return $true } catch { return $false }
+}
+$script:HasPageReads = Probe-Counter '\Memory\Page Reads/sec'
+$script:HasPagesInput = (-not $script:HasPageReads) -and (Probe-Counter '\Memory\Pages Input/sec')
+$script:HasDiskTotal = Probe-Counter '\PhysicalDisk(_Total)\Bytes Read/sec'
+$script:HasDiskAny = (-not $script:HasDiskTotal) -and (Probe-Counter '\PhysicalDisk(*)\Bytes Read/sec')
+$script:HasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
+$MetricProbe = @{
+    process_tree_cim        = "Win32_Process (locale-free; expected on Windows)"
+    process_page_faults_cim = "Win32_PerfRawData_PerfProc_Process (locale-free; probed at run time)"
+    system_memory_cim       = "Win32_OperatingSystem (locale-free)"
+    system_page_reads       = if ($script:HasPageReads) { '\Memory\Page Reads/sec' } elseif ($script:HasPagesInput) { 'FALLBACK \Memory\Pages Input/sec' } else { 'UNAVAILABLE (localized names?)' }
+    system_disk_read        = if ($script:HasDiskTotal) { '\PhysicalDisk(_Total)\Bytes Read/sec' } elseif ($script:HasDiskAny) { 'FALLBACK \PhysicalDisk(*)\Bytes Read/sec' } else { 'UNAVAILABLE (localized names?)' }
+    gpu_nvidia_smi          = if ($script:HasNvidia) { 'available' } else { 'UNAVAILABLE (nvidia-smi not found)' }
+}
+$MetricProbe.GetEnumerator() | ForEach-Object { "metric-probe: $($_.Key) = $($_.Value)" } | Out-File -Encoding utf8 (Join-Path $runRoot "metric-probe.txt")
+
+# ---- sampler -----------------------------------------------------------------
+$SampleHeader = "timestamp,run_tag,mode,process_count,process_working_set_bytes,process_private_bytes,process_page_faults_total,system_commit_used_bytes,system_available_ram_bytes,system_page_reads_per_sec,disk_read_bytes_per_sec_system,gpu_mem_used_mib,gpu_util_percent"
+
+function Start-RunSampler([string]$RootPid, [string]$CsvPath, [string]$Tag, [string]$Mode) {
+    $probePageReads = $script:HasPageReads; $probePagesInput = $script:HasPagesInput
+    $probeDiskTotal = $script:HasDiskTotal; $probeDiskAny = $script:HasDiskAny
+    $probeNvidia = $script:HasNvidia
+    Start-Job -ScriptBlock {
+        param($RootPid, $CsvPath, $Tag, $Mode, $pPageReads, $pPagesInput, $pDiskTotal, $pDiskAny, $pNvidia)
+        $SampleHeader | Out-File -Encoding ascii $CsvPath
+        $U = "UNAVAILABLE"
+        $pfPrev = $null
+        $deadline = (Get-Date).AddHours(3)
         while ((Get-Date) -lt $deadline) {
             $ts = (Get-Date).ToString("o")
-            $gpu = (& nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>$null) -split ',' | ForEach-Object { $_.Trim() }
-            $gm = if ($gpu.Count -ge 2) { $gpu[0] } else { "NA" }
-            $gu = if ($gpu.Count -ge 2) { $gpu[1] } else { "NA" }
-            $counters = @()
+            $ws = $U; $priv = $U; $pf = $U; $cnt = $U
+            # process tree of this run (locale-free CIM)
             try {
-                $counters = (Get-Counter -Counter "\Memory\Working Set","\Memory\Committed Bytes","\Memory\Pages Input/sec","\PhysicalDisk(_Total)\Bytes Read/sec" -ErrorAction Stop).CounterSamples
+                $all = Get-CimInstance -ClassName Win32_Process -ErrorAction Stop
+                $ids = New-Object System.Collections.Generic.HashSet[int]
+                [void]$ids.Add([int]$RootPid)
+                $byParent = @{}
+                foreach ($p in $all) { if (-not $byParent.ContainsKey([int]$p.ParentProcessId)) { $byParent[[int]$p.ParentProcessId] = @() }; $byParent[[int]$p.ParentProcessId] += $p }
+                $queue = New-Object System.Collections.Generic.Queue[int]
+                $queue.Enqueue([int]$RootPid)
+                while ($queue.Count -gt 0) {
+                    $cur = $queue.Dequeue()
+                    if ($byParent.ContainsKey($cur)) { foreach ($c in $byParent[$cur]) { if ($ids.Add([int]$c.ProcessId)) { $queue.Enqueue([int]$c.ProcessId) } } }
+                }
+                $sumWs = [int64]0; $sumPriv = [int64]0; $n = 0
+                foreach ($p in $all) { if ($ids.Contains([int]$p.ProcessId)) { $sumWs += [int64]$p.WorkingSetSize; $sumPriv += [int64]$p.PrivatePageCount; $n++ } }
+                if ($n -gt 0) { $ws = "$sumWs"; $priv = "$sumPriv"; $cnt = "$n" } else { $cnt = "0" }
+                # cumulative page faults for the tree
+                try {
+                    $perf = Get-CimInstance -ClassName Win32_PerfRawData_PerfProc_Process -ErrorAction Stop
+                    $sumPf = [int64]0; $found = $false
+                    foreach ($p in $perf) { if ($ids.Contains([int]$p.IDProcess)) { $sumPf += [int64]$p.PageFaults; $found = $true } }
+                    if ($found) { $pf = "$sumPf" }
+                } catch { $pf = $U }
+            } catch { $cnt = $U }
+            # system memory (locale-free CIM)
+            $commit = $U; $avail = $U
+            try {
+                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+                $commit = "$(([int64]$os.TotalVirtualMemorySize - [int64]$os.FreeVirtualMemory) * 1024)"
+                $avail = "$([int64]$os.FreePhysicalMemory * 1024)"
             } catch { }
-            $ws = ($counters | Where-Object {$_.Path -like "*Working Set*"} | Select-Object -First 1).CookedValue
-            $cm = ($counters | Where-Object {$_.Path -like "*Committed Bytes*"} | Select-Object -First 1).CookedValue
-            $pf = ($counters | Where-Object {$_.Path -like "*Pages Input*"} | Select-Object -First 1).CookedValue
-            $dr = ($counters | Where-Object {$_.Path -like "*Bytes Read*"} | Select-Object -First 1).CookedValue
-            "$ts,$gm,$gu,$([math]::Round(($ws|ForEach-Object {$_})/1MB,1)),$([math]::Round(($cm|ForEach-Object {$_})/1MB,1)),$pf,$dr" | Out-File -Append -Encoding ascii $csvPath
+            # hard-fault proxy + disk (English Get-Counter; documented fallbacks; else UNAVAILABLE)
+            $pageReads = $U
+            if ($pPageReads) { try { $c = (Get-Counter -Counter '\Memory\Page Reads/sec' -ErrorAction Stop).CounterSamples[0]; $pageReads = "$([math]::Round($c.CookedValue,3))" } catch { } }
+            elseif ($pPagesInput) { try { $c = (Get-Counter -Counter '\Memory\Pages Input/sec' -ErrorAction Stop).CounterSamples[0]; $pageReads = "$([math]::Round($c.CookedValue,3))" } catch { } }
+            $disk = $U
+            if ($pDiskTotal) { try { $c = (Get-Counter -Counter '\PhysicalDisk(_Total)\Bytes Read/sec' -ErrorAction Stop).CounterSamples[0]; $disk = "$([math]::Round($c.CookedValue,1))" } catch { } }
+            elseif ($pDiskAny) {
+                try {
+                    $s = (Get-Counter -Counter '\PhysicalDisk(*)\Bytes Read/sec' -ErrorAction Stop).CounterSamples |
+                         Where-Object { $_.InstanceName -ne '_total' } | ForEach-Object { $_.CookedValue }
+                    if ($null -ne $s) { $disk = "$([math]::Round(($s | Measure-Object -Sum).Sum,1))" }
+                } catch { }
+            }
+            $gm = $U; $gu = $U
+            if ($pNvidia) {
+                try {
+                    $line = (& nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+                    if ($line) { $parts = $line -split ','; if ($parts.Count -ge 2) { $gm = $parts[0].Trim(); $gu = $parts[1].Trim() } }
+                } catch { }
+            }
+            "$ts,$Tag,$Mode,$cnt,$ws,$priv,$pf,$commit,$avail,$pageReads,$disk,$gm,$gu" | Out-File -Append -Encoding ascii $CsvPath
             Start-Sleep -Seconds 1
         }
-    } -ArgumentList $csvPath
-    return $job
+    } -ArgumentList $RootPid, $CsvPath, $Tag, $Mode, $probePageReads, $probePagesInput, $probeDiskTotal, $probeDiskAny, $probeNvidia
 }
-function Stop-Sampler($job) {
-    if ($job) { Stop-Job $job -ErrorAction SilentlyContinue; Receive-Job $job -ErrorAction SilentlyContinue | Out-Null; Remove-Job $job -Force -ErrorAction SilentlyContinue }
+
+function Get-NumericPeak([string]$csvPath, [string]$col) {
+    if (-not (Test-Path -LiteralPath $csvPath)) { return "UNAVAILABLE" }
+    $vals = @()
+    Import-Csv -LiteralPath $csvPath | ForEach-Object {
+        $v = $_.$col
+        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { try { $vals += [double]$v } catch { } }
+    }
+    if ($vals.Count -eq 0) { return "UNAVAILABLE" }
+    return ("{0:F1}" -f ($vals | Measure-Object -Maximum).Maximum)
 }
-function Get-Peak([string]$csvPath, [string]$col) {
-    if (-not (Test-Path $csvPath)) { return "NA" }
-    $vals = Import-Csv $csvPath | ForEach-Object { $v = $_.$col; if ($v -and $v -ne "NA" -and $v -ne "") { [double]$v } }
-    if ($vals) { return ($vals | Measure-Object -Maximum).Maximum } else { return "NA" }
+function Get-NumericMin([string]$csvPath, [string]$col) {
+    if (-not (Test-Path -LiteralPath $csvPath)) { return "UNAVAILABLE" }
+    $vals = @()
+    Import-Csv -LiteralPath $csvPath | ForEach-Object {
+        $v = $_.$col
+        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { try { $vals += [double]$v } catch { } }
+    }
+    if ($vals.Count -eq 0) { return "UNAVAILABLE" }
+    return ("{0:F1}" -f ($vals | Measure-Object -Minimum).Minimum)
 }
-function Parse-Run([string]$rawLog) {
-    $t = Get-Content -LiteralPath $rawLog -Raw -ErrorAction SilentlyContinue
-    $ttft = "SEE_RAW"; $pf = "SEE_RAW"; $dc = "SEE_RAW"
+function Get-CounterDelta([string]$csvPath, [string]$col) {
+    if (-not (Test-Path -LiteralPath $csvPath)) { return "UNAVAILABLE" }
+    $vals = @()
+    Import-Csv -LiteralPath $csvPath | ForEach-Object {
+        $v = $_.$col
+        if ($v -and $v -ne "UNAVAILABLE" -and $v -ne "") { try { $vals += [double]$v } catch { } }
+    }
+    if ($vals.Count -lt 2) { return "UNAVAILABLE" }
+    return ("{0:F0}" -f ($vals[-1] - $vals[0]))
+}
+function Parse-BenchText([string]$path) {
+    $ttft = "NOT_PARSED"; $pf = "NOT_PARSED"; $dc = "NOT_PARSED"
+    if (-not (Test-Path -LiteralPath $path)) { return @($ttft, $pf, $dc) }
+    $t = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
     if ($t) {
-        $m = [regex]::Matches($t, "(?i)ttft[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)")
-        if ($m.Count -gt 0) { $ttft = $m[$m.Count-1].Groups[1].Value }
-        $m = [regex]::Matches($t, "(?i)prefill[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)\s*tok")
-        if ($m.Count -gt 0) { $pf = $m[$m.Count-1].Groups[1].Value }
-        $m = [regex]::Matches($t, "(?i)decode[^0-9]{0,20}([0-9]+(?:\.[0-9]+)?)\s*tok")
-        if ($m.Count -gt 0) { $dc = $m[$m.Count-1].Groups[1].Value }
+        $m = [regex]::Matches($t, "(?i)ttft[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)"); if ($m.Count) { $ttft = $m[$m.Count - 1].Groups[1].Value }
+        $m = [regex]::Matches($t, "(?i)prefill[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)\s*tok"); if ($m.Count) { $pf = $m[$m.Count - 1].Groups[1].Value }
+        $m = [regex]::Matches($t, "(?i)decode[^0-9]{0,24}([0-9]+(?:\.[0-9]+)?)\s*tok"); if ($m.Count) { $dc = $m[$m.Count - 1].Groups[1].Value }
     }
     return @($ttft, $pf, $dc)
 }
-function Invoke-OneRun([string]$mode, [int]$run, [string]$kind) {
-    $tag = "{0}-{1}-{2}" -f $mode, $kind, $run
-    $rawLog = Join-Path $OutRoot "$tag.raw.log"
-    $samplerCsv = Join-Path $OutRoot "$tag-sampler.csv"
-    Write-Host "--- $tag ---"
-    $sampler = Start-Sampler $tag
-    $args = @("--model", $Model, "--kv", "int8", "--ple-io", $mode, "--max-context", "$Context", "--max-new", "$MaxNew", "--spec", "8")
-    if ($ExtraBenchArgs) { $args += ($ExtraBenchArgs -split ' ') }
-    & $Bench @args 2>&1 | Tee-Object -FilePath $rawLog | Out-Null
-    $code = $LASTEXITCODE
-    Start-Sleep -Seconds 2
-    Stop-Sampler $sampler
-    $p = Parse-Run $rawLog
-    $row = "$mode,$run,$kind,$($p[0]),$($p[1]),$($p[2]),$(Get-Peak $samplerCsv 'gpu_mem_mb'),$(Get-Peak $samplerCsv 'ram_ws_mb'),$(Get-Peak $samplerCsv 'commit_mb'),$(Get-Peak $samplerCsv 'pages_input_per_s'),$(Get-Peak $samplerCsv 'disk_read_bps'),$rawLog,$samplerCsv,exit=$code"
-    $row | Out-File -Append -Encoding ascii $csv
-    Write-Host "    -> $row"
+
+# ---- per-run invocation ------------------------------------------------------
+$script:Failures = 0
+$script:Rows = New-Object System.Collections.Generic.List[string]
+$runIndex = 0
+
+function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode) {
+    $script:runIndex++
+    $tag = "p{0}-{1}" -f $pair, $mode
+    $stdout = Join-Path $runRoot "$tag.stdout.log"
+    $stderr = Join-Path $runRoot "$tag.stderr.log"
+    $cmdFile = Join-Path $runRoot "$tag.command.txt"
+    $samples = Join-Path $runRoot "$tag.samples.csv"
+    $logsDir = Join-Path $runRoot "logs\$tag"
+    New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
+
+    $argList = @("--model", $Model, "--kv", "int8", "--ple-io", $mode,
+                 "--max-context", "$Context", "--max-new", "$MaxNew", "--spec", "$Spec")
+    if ($Seed -gt 0) { $argList += @("--seed", "$Seed") }
+    if ($ExtraBenchArgs) { $argList += $ExtraBenchArgs }
+    $argList += @("--logs", $logsDir)
+
+    # Start-Process -ArgumentList joins its elements with spaces WITHOUT quoting them, so an array
+    # would split any token containing spaces. Build one pre-quoted command-line string instead
+    # (same rules CommandLineToArgvW / .NET's argument parser apply).
+    $argLine = ($argList | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    ("{0} 2> `"$stderr`" 1> `"$stdout`"" -f (@($Bench) | ForEach-Object { if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ } }) + ' ' + $argLine) | Out-File -Encoding utf8 $cmdFile
+
+    $cacheState = if ($script:runIndex -eq 1) { "first-run (OS file cache state UNKNOWN; least warm of the experiment)" }
+                  else { "repeat-run (OS file cache likely warm from earlier runs)" }
+
+    Write-Host "--- $tag ($cacheState) ---"
+    $proc = Start-Process -FilePath $Bench -ArgumentList $argLine `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
+    $sampler = Start-RunSampler -RootPid $proc.Id -CsvPath $samples -Tag $tag -Mode $mode
+    $samplerOk = "OK"
+    Wait-Process -Id $proc.Id -ErrorAction SilentlyContinue
+    $exitCode = $proc.ExitCode
+    if ($null -eq $exitCode) { try { $exitCode = (Get-Process -Id $proc.Id -ErrorAction Stop).ExitCode } catch { $exitCode = -1 } }
+    Start-Sleep -Seconds 2   # let one more sample land
+    if ($sampler) {
+        Stop-Job $sampler -ErrorAction SilentlyContinue
+        $sout = Receive-Job $sampler -ErrorAction SilentlyContinue
+        if ($sout) { $sout | Out-File -Append -Encoding utf8 (Join-Path $runRoot "sampler-errors.log") }
+        Remove-Job $sampler -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $samples)) { $samplerOk = "SAMPLER_FAILED" }
+    } else { $samplerOk = "SAMPLER_FAILED" }
+
+    $stdoutBytes = 0
+    if (Test-Path -LiteralPath $stdout) { $stdoutBytes = (Get-Item -LiteralPath $stdout).Length }
+    $status = "OK"
+    if ($exitCode -ne 0) { $status = "FAILED_EXIT_$exitCode" }
+    elseif ($stdoutBytes -eq 0) { $status = "FAILED_EMPTY_OUTPUT" }
+    if ($status -ne "OK") { $script:Failures++ }
+
+    $p = Parse-BenchText $stdout
+    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21}" -f `
+        $pair, $orderInPair, $mode, $tag, "fresh-process", $cacheState, $exitCode, $status, `
+        $p[0], $p[1], $p[2], `
+        (Get-NumericPeak $samples 'process_working_set_bytes'), `
+        (Get-NumericPeak $samples 'process_private_bytes'), `
+        (Get-CounterDelta $samples 'process_page_faults_total'), `
+        (Get-NumericPeak $samples 'system_commit_used_bytes'), `
+        (Get-NumericMin $samples 'system_available_ram_bytes'), `
+        (Get-NumericPeak $samples 'system_page_reads_per_sec'), `
+        (Get-NumericPeak $samples 'disk_read_bytes_per_sec_system'), `
+        (Get-NumericPeak $samples 'gpu_mem_used_mib'), `
+        (Get-NumericPeak $samples 'gpu_util_percent'), `
+        $samplerOk, $stdout)
+    $script:Rows.Add($row)
+    Write-Host "    status=$status exit=$exitCode sampler=$samplerOk"
 }
 
-Write-Host "=== PLE A/B: identical params, sequential runs, no cache destruction ==="
-foreach ($mode in @("direct", "ram")) {
-    Write-Host "===== MODE: $mode ====="
-    for ($i = 1; $i -le $ColdRuns; $i++) { Invoke-OneRun $mode $i "cold" }
-    for ($i = 1; $i -le $WarmRuns; $i++) { Invoke-OneRun $mode $i "warm" }
+# ---- balanced paired experiment ---------------------------------------------
+# pair i odd  -> direct, ram ; pair i even -> ram, direct. Never concurrent.
+for ($pair = 1; $pair -le $Pairs; $pair++) {
+    $order = if ($pair % 2 -eq 1) { @("direct", "ram") } else { @("ram", "direct") }
+    for ($k = 0; $k -lt $order.Count; $k++) { Invoke-OneRun $pair ($k + 1) $order[$k] }
 }
-Write-Host "DONE. Results: $csv ; raw logs: $OutRoot\*.raw.log"
-Write-Host "Status of measurements: MEASURED only after you inspect these logs; report medians + spread, both cache kinds separately."
+
+# ---- outputs -----------------------------------------------------------------
+$runsCsv = Join-Path $runRoot "runs.csv"
+"pair,pair_order_in_pair,mode,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_tps,decode_tps,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
+    Out-File -Encoding ascii $runsCsv
+$script:Rows | ForEach-Object { $_ | Out-File -Append -Encoding ascii $runsCsv }
+
+$summary = Join-Path $runRoot "summary.md"
+@(
+    "# PLE A/B experiment $stamp",
+    "",
+    "- model: ``$Model``",
+    "- preset: ``$Preset`` (identity source unless -Model given)",
+    "- bench: ``$Bench``",
+    "- parameters: --kv int8 --max-context $Context --max-new $MaxNew --spec $Spec --seed $Seed (identical in both modes; only --ple-io differs)",
+    "- ordering: balanced pairs (odd pairs direct->ram, even pairs ram->direct); one process at a time",
+    "- process state: every run is a fresh process; OS file-cache state is NOT controlled and NEVER called cold",
+    "- metric probe:",
+    ($MetricProbe.GetEnumerator() | ForEach-Object { "  - $($_.Key): $($_.Value)" }),
+    "- runs: $($script:Rows.Count), failures: $($script:Failures)",
+    "- files: runs.csv, ``*.samples.csv`` (1 Hz), ``*.stdout.log``, ``*.stderr.log``, ``*.command.txt``, ``logs\`` (engine logs via --logs)",
+    "- values: UNAVAILABLE = counter missing on this system; NOT_PARSED = field absent from output; 0 = real measured zero. They are never interchanged.",
+    "",
+    "Status of the measurements: MEASURED only for the rows in runs.csv of THIS directory; compare medians per mode, keep failures visible."
+) | Out-File -Encoding utf8 $summary
+
+Write-Host ""
+Write-Host "Experiment dir: $runRoot"
+Write-Host "Runs: $($script:Rows.Count)  Failures: $script:Failures"
+if ($script:Failures -gt 0) {
+    Write-Host "STATUS: FAILED - $script:Failures required run(s) failed; see runs.csv and *.stderr.log"
+    exit 1
+}
+Write-Host "STATUS: OK - all runs exited 0 with non-empty output; inspect runs.csv before any conclusion."
+exit 0

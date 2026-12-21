@@ -7,9 +7,20 @@
       "description": "The newest Visual Studio installed, with the CUDA toolkit CUDA_PATH names: no Developer prompt needed",
       "binaryDir": "${sourceDir}/build",
       "toolset": { "value": "cuda=$env{CUDA_PATH}", "strategy": "set" }
+    },
+    {
+      "name": "qwen4-5070",
+      "displayName": "Qwen4-5070 (Qwen4-only + AVX2-only CPU)",
+      "description": "The fork's preset: only the qwen4exp architecture and no AVX-512 CPU kernel TUs (Core i5-14600KF class); everything else inherits the release preset",
+      "inherits": "release",
+      "cacheVariables": {
+        "BASALT_MODELS": "qwen4exp",
+        "BASALT_CPU_NO_AVX512": "ON"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "release", "configurePreset": "release", "configuration": "Release" }
+    { "name": "release", "configurePreset": "release", "configuration": "Release" },
+    { "name": "qwen4-5070", "configurePreset": "qwen4-5070", "configuration": "Release" }
   ]
 }

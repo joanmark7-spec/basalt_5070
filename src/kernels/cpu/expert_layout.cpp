@@ -29,6 +29,12 @@ void expert_layout_none(int64_t n_layers) {
 int cpu_isa_cap() { return 3; }   // no cap
 
 bool cpu_avx512_ok() {
+#ifdef BASALT_CPU_NO_AVX512
+    // This build carries no AVX-512 kernels (cmake/avx2_only.cmake): whatever the CPU says, false is the
+    // only answer that keeps the dispatch off the absent names in x86_avx512_absent.cpp. On an AVX2-only
+    // host (the Core i5-14600KF and its class) this is what the CPUID probe below returns anyway.
+    return false;
+#else
     static const bool ok = [] {
         if (cpu_isa_cap() < 3) return false;
         unsigned r[4] = {0, 0, 0, 0};
@@ -46,6 +52,7 @@ bool cpu_avx512_ok() {
                ((ebx >> 8) & 1u);
     }();
     return ok;
+#endif
 }
 
 bool cpu_avx2_ok() {

@@ -5,7 +5,7 @@
 | Этап | Содержание | Статус | Критерий готовности |
 |---|---|---|---|
 | 1. Baseline | `scripts/check-5070.*`, `scripts/bench-5070.*`, матрица B1–B7 на RTX 5070 | ⬜ на вашем ПК | `baseline-results.md` заполнен, коммит |
-| 2. Qwen4-only | 2.1 `-DBASALT_MODELS=qwen4exp` (готово из коробки); 2.2 только шейп `kA3b` в `shape.hpp`; 2.3 отказ от peer/split на уровне флагов; 2.4 AVX2-only CPU | ⬜ | собирается, parity-тесты `tests/models/qwen4exp/` зелёные, tok/s не хуже baseline |
+| 2. Qwen4-only | 2.1 `-DBASALT_MODELS=qwen4exp` ✅ (пресет `qwen4-5070`); 2.4 AVX2-only CPU ✅ (`BASALT_CPU_NO_AVX512`, проверено `scripts/verify-cpu.sh`: 13/13 и 12/12); 2.2 только шейп `kA3b` — ⏸ отложен до nvcc/GPU (kA3b переиспользует копии кода Flash, ~12 .cu/.inc файлов); 2.3 peer/split — ✗ не нужно (STQ и так отказывает на старте) | ⬜ частично | 2.2: собирается с nvcc, parity-тесты `tests/models/qwen4exp/` зелёные, tok/s не хуже baseline |
 | 3. Hardware tuning | `--pool-workers`/`--pool-affinity` по B6/B7; переобучение экспертного профиля под код (`--expert-profile-save`); `--ple-row-cache`; `--kv nvfp4` по B3 | ⬜ | +5% резидентных экспертов или +10% decode без потери качества |
 | 4. Speculation | MTP vs DFlash 2 vs DMTP vs `--spec 0` на 5070 (B1/B2/B4 + DMTP) | ⬜ | выбран драфтер для релизного профиля, accept rate зафиксирован |
 | 5. CUDA profiling | `--profile`/`decode_timing`/`stage_timing`; точечные правки `dec_moe`/`gdn`/`qsa`/`hc_fused` | ⬜ | горячие ядра названы цифрами, правки только по профайлу |

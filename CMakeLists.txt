@@ -28,6 +28,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
+# The AVX2-only CPU build for hosts without AVX-512 (the Core i5-14600KF and its class: AVX2 + AVX-VNNI, no
+# AVX-512). The dispatch already picks the AVX2 rungs there through cpu_avx512_ok(); this option takes the
+# AVX-512 kernel translation units out of the build as well and makes cpu_avx512_ok() answer false whatever
+# the CPU says, so the absent names can never be reached. Same bargain as cmake/arm64.cmake: the dispatch
+# files keep one text for every build. See cmake/avx2_only.cmake.
+option(BASALT_CPU_NO_AVX512 "Build without the AVX-512 CPU kernel TUs (AVX2-only hosts, e.g. i5-14600KF)" OFF)
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
 option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120

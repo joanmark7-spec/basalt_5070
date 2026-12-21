@@ -11,6 +11,15 @@
         { "type": "configure", "name": "release" },
         { "type": "build", "name": "release" }
       ]
+    },
+    {
+      "name": "qwen4-5070",
+      "displayName": "Qwen4-5070 build",
+      "description": "Qwen4-only (BASALT_MODELS=qwen4exp) with the AVX2-only CPU kernels (BASALT_CPU_NO_AVX512): the fork's preset for a Core i5-14600KF + RTX 5070 host",
+      "steps": [
+        { "type": "configure", "name": "qwen4-5070" },
+        { "type": "build", "name": "qwen4-5070" }
+      ]
     }
   ]
 }

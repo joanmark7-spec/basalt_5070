@@ -152,6 +152,11 @@ if(BASALT_ARM64)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
   cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
+if(BASALT_CPU_NO_AVX512 AND NOT BASALT_ARM64)
+  # the AVX-512 TUs out and the absent names in, for AVX2-only hosts such as the Core i5-14600KF
+  include(${CMAKE_CURRENT_LIST_DIR}/avx2_only.cmake)
+  basalt_avx2_only_kernels_cpu()
+endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity tests/kernels/cpu/router_dot_parity.cpp)

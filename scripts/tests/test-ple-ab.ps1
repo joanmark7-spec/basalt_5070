@@ -7,7 +7,11 @@
 # :287/:315) using fixture files under scripts/tests/fixtures/ - never invented strings:
 # correct decode, correct prefill (engine/wall separate), several benchmark runs, absent
 # metrics (NOT_PARSED/UNAVAILABLE, never 0), changed output format and invalid values both
-# -> PARSE_FAILED (never a successful measurement). No GPU, no model.
+# -> PARSE_FAILED (never a successful measurement). The harness also passes the REAL
+# prefill length (-p <ctx>, fixtures encode it as pp@CTX@), the preset gpu/vision/
+# max-running (never implicit defaults) and the fixed decode set -t conv,struct,prose;
+# decode_tps is the AGGREGATE total tokens / total time with per-fixture decode_*_tps
+# columns. No GPU, no model.
 $ErrorActionPreference = "Continue"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Split-Path -Parent (Split-Path -Parent $here)
@@ -65,6 +69,8 @@ function Invoke-PleAb([hashtable]$env2, [object[]]$argz) {
     }
 }
 
+function Test-InvPair($inv, $f, $v) { $i = [array]::IndexOf($inv, $f); return ($i -ge 0 -and ($i + 1) -lt $inv.Count -and $inv[$i + 1] -eq $v) }
+
 Write-Host "== case 1: model missing -> exit 2, BLOCKED =="
 $r = Invoke-PleAb @{} @("-Model", (Join-Path $tmp "no-such-model.basalt"), "-Bench", $stub, "-OutRoot", (Join-Path $tmp "o1"))
 Check "exit code 2" ($r.code -eq 2)
@@ -98,7 +104,10 @@ Check "first run labeled first-run with UNKNOWN cache note" ($rows[0].cache_stat
 Check "later runs labeled repeat-run" ($rows[1].cache_state -match "repeat-run")
 Check "missing counters are UNAVAILABLE, never 0" ($rows[0].process_working_set_bytes_peak -eq "UNAVAILABLE" -and $rows[0].gpu_util_percent_peak -eq "UNAVAILABLE")
 # blocking-defect fix: metrics come from the REAL bench run lines (bench_sessions.cpp:287/:315)
-Check "decode_tps = mean of real decode run lines (56.3, got $($rows[0].decode_tps))" ($rows[0].decode_tps -eq "56.3")
+Check "decode_tps = AGGREGATE total tokens / total time (50.3, got $($rows[0].decode_tps))" ($rows[0].decode_tps -eq "50.3")
+Check "decode_conv_tps = fixture's own tok/s (62.5, got $($rows[0].decode_conv_tps))" ($rows[0].decode_conv_tps -eq "62.5")
+Check "decode_struct_tps (48.0, got $($rows[0].decode_struct_tps))" ($rows[0].decode_struct_tps -eq "48.0")
+Check "decode_prose_tps (58.4, got $($rows[0].decode_prose_tps))" ($rows[0].decode_prose_tps -eq "58.4")
 Check "prefill ENGINE tps parsed separately (4800.0, got $($rows[0].prefill_engine_tps))" ($rows[0].prefill_engine_tps -eq "4800.0")
 Check "prefill WALL tps parsed separately (4610.0, got $($rows[0].prefill_wall_tps))" ($rows[0].prefill_wall_tps -eq "4610.0")
 Check "ttft UNAVAILABLE - text output has no TTFT source (got $($rows[0].ttft_ms))" ($rows[0].ttft_ms -eq "UNAVAILABLE")
@@ -108,6 +117,9 @@ Check "gen_tokens recorded for every run" (@($rows | Where-Object { $_.gen_token
 $dir1 = $dirs[0].FullName
 foreach ($f in @("summary.md", "metric-probe.txt")) { Check "$f exists" (Test-Path -LiteralPath (Join-Path $dir1 $f)) }
 Check "per-run stdout logs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.stdout.log").Count -eq 4)
+$pp8192Files = @(Get-ChildItem -LiteralPath $dir1 -Filter "*.stdout.log" |
+    Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "run 1 pp8192 8192 tokens" })
+Check "stdout logs contain the REAL pp8192 prefill line ($($pp8192Files.Count) of 4)" ($pp8192Files.Count -eq 4)
 Check "per-run stderr logs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.stderr.log").Count -eq 4)
 Check "per-run command files exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.command.txt").Count -eq 4)
 Check "per-run sample CSVs exist" (@(Get-ChildItem -LiteralPath $dir1 -Filter "*.samples.csv").Count -eq 4)
@@ -121,6 +133,11 @@ $cmd0 = Get-Content -LiteralPath (Join-Path $dir1 "c8192-p1-direct.command.txt")
 Check "command carries preset --kv int8" ($cmd0 -match "--kv\s+int8")
 Check "command carries preset --drafter dflash2" ($cmd0 -match "--drafter\s+dflash2")
 Check "command carries preset --spec 8" ($cmd0 -match "--spec\s+8")
+Check "command carries -p 8192 (the REAL prefill length of this point)" ($cmd0 -match "\s-p\s+8192")
+Check "command carries -t conv,struct,prose (fixed decode set)" ($cmd0 -match "\s-t\s+conv,struct,prose")
+Check "command carries preset --gpu 0" ($cmd0 -match "--gpu\s+0")
+Check "command carries preset --vision off" ($cmd0 -match "--vision\s+off")
+Check "command carries preset --max-running 1" ($cmd0 -match "--max-running\s+1")
 Check "max_context column present and 8192" (@($rows | Where-Object { $_.max_context -ne "8192" }).Count -eq 0)
 
 # argument checks against the stub recording
@@ -149,6 +166,13 @@ Check "pair 1 identical except mode/logs" ($n0 -eq $n1)
 Check "pair 2 identical except mode/logs" ($n2 -eq $n3)
 $mi = [array]::IndexOf($invs[0], "--model")
 Check "model path with spaces is ONE token" ($mi -ge 0 -and $invs[0][$mi + 1] -eq $model)
+# argv pairs from the ACTUAL exec - not only the recorded command text
+Check "-p 8192 present in argv" (Test-InvPair $invs[0] "-p" "8192")
+Check "-t conv,struct,prose present in argv" (Test-InvPair $invs[0] "-t" "conv,struct,prose")
+Check "--gpu 0 present in argv" (Test-InvPair $invs[0] "--gpu" "0")
+Check "--vision off present in argv" (Test-InvPair $invs[0] "--vision" "off")
+Check "--max-running 1 present in argv" (Test-InvPair $invs[0] "--max-running" "1")
+Check "--max-context 8192 still present in argv" (Test-InvPair $invs[0] "--max-context" "8192")
 
 Write-Host "== case 4: second experiment gets a fresh directory =="
 $envOut4 = Join-Path $tmp "o4"
@@ -184,7 +208,7 @@ $runs7 = Import-Csv -LiteralPath (Get-ChildItem -LiteralPath $envOut7 -Directory
 Check "6 runs (3 contexts x 2 modes)" ($runs7.Count -eq 6)
 # blocking-defect fix: real run lines present -> every row carries the parsed sum (never 0)
 Check "gen_tokens parsed in every row (10592, got $($runs7[0].gen_tokens))" (@($runs7 | Where-Object { $_.gen_tokens -ne "10592" }).Count -eq 0)
-Check "decode_tps parsed in every row (56.3)" (@($runs7 | Where-Object { $_.decode_tps -ne "56.3" }).Count -eq 0)
+Check "decode_tps aggregate in every row (50.3, bad $((@($runs7 | Where-Object { $_.decode_tps -ne "50.3" })).Count))" (@($runs7 | Where-Object { $_.decode_tps -ne "50.3" }).Count -eq 0)
 $ctxSeq = ($runs7 | ForEach-Object { $_.max_context }) -join ","
 Check "contexts 8192,8192,32768,32768,65536,65536 (got $ctxSeq)" ($ctxSeq -eq "8192,8192,32768,32768,65536,65536")
 $seq7 = ($runs7 | ForEach-Object { $_.mode }) -join ","
@@ -203,11 +227,35 @@ foreach ($inv in $invs7) {
     if ($iSp -lt 0 -or $inv[$iSp + 1] -ne "8") { $allPreset = $false }
 }
 Check "every invocation carries preset kv/drafter/spec (int8/dflash2/8)" ($allPreset)
+$allPreset2 = $true
+foreach ($inv in $invs7) {
+    $iG = [array]::IndexOf($inv, "--gpu"); $iV = [array]::IndexOf($inv, "--vision"); $iR = [array]::IndexOf($inv, "--max-running")
+    if ($iG -lt 0 -or $inv[$iG + 1] -ne "0") { $allPreset2 = $false }
+    if ($iV -lt 0 -or $inv[$iV + 1] -ne "off") { $allPreset2 = $false }
+    if ($iR -lt 0 -or $inv[$iR + 1] -ne "1") { $allPreset2 = $false }
+}
+Check "every invocation carries preset gpu/vision/max-running (0/off/1)" ($allPreset2)
 $cmds7 = @(Get-ChildItem -LiteralPath (Get-ChildItem -LiteralPath $envOut7 -Directory | Select-Object -First 1 | ForEach-Object { $_.FullName }) -Filter "*.command.txt")
 $has32 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "--max-context\s+32768" }).Count -gt 0
 $has65 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "--max-context\s+65536" }).Count -gt 0
 Check "long context 32768 present in commands" ($has32)
 Check "long context 65536 present in commands" ($has65)
+$hasP8 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "\s-p\s+8192" }).Count -eq 2
+Check "commands for 8192 carry -p 8192 ($hasP8)" $hasP8
+$hasP32 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "\s-p\s+32768" }).Count -eq 2
+Check "commands for 32768 carry -p 32768 ($hasP32)" $hasP32
+$hasP65 = @($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "\s-p\s+65536" }).Count -eq 2
+Check "commands for 65536 carry -p 65536 ($hasP65)" $hasP65
+Check "all 6 commands carry -t conv,struct,prose" (@($cmds7 | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match "\s-t\s+conv,struct,prose" }).Count -eq 6)
+# the ACTUAL stdout lines - not only the passed arguments
+$dir7 = Get-ChildItem -LiteralPath $envOut7 -Directory | Select-Object -First 1
+function Test-PpLine([string]$d, [string]$filter, [string]$pat, [int]$want) {
+    $n = @(Get-ChildItem -LiteralPath $d -Filter $filter | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match $pat }).Count
+    return ($n -eq $want)
+}
+Check "stdout logs contain the REAL pp8192 line (2 of 2)" (Test-PpLine $dir7.FullName "c8192-*.stdout.log" "run 1 pp8192 8192 tokens" 2)
+Check "stdout logs contain the REAL pp32768 line (2 of 2)" (Test-PpLine $dir7.FullName "c32768-*.stdout.log" "run 1 pp32768 32768 tokens" 2)
+Check "stdout logs contain the REAL pp65536 line (2 of 2)" (Test-PpLine $dir7.FullName "c65536-*.stdout.log" "run 1 pp65536 65536 tokens" 2)
 
 Write-Host "== case 8: sampler failure -> MEASUREMENT_INCOMPLETE (never OK), exit 1 =="
 $envOut8 = Join-Path $tmp "o8"
@@ -256,11 +304,12 @@ Check "ttft-style numeric field uses a DOT (0.1, got '$($runs9[0].system_page_re
 Check "disk peak uses a DOT (1234.5, got '$($runs9[0].disk_read_bytes_per_sec_system_peak)')" ($runs9[0].disk_read_bytes_per_sec_system_peak -eq "1234.5")
 Check "ws peak formatted invariant (1234567.0)" ($runs9[0].process_working_set_bytes_peak -eq "1234567.0")
 # parsed bench metrics must keep the DOT under ru-RU too (comma would corrupt the CSV)
-Check "decode_tps invariant under ru-RU (56.3, got '$($runs9[0].decode_tps)')" ($runs9[0].decode_tps -eq "56.3")
+Check "decode_tps aggregate invariant under ru-RU (50.3, got '$($runs9[0].decode_tps)')" ($runs9[0].decode_tps -eq "50.3")
+Check "decode_conv_tps invariant under ru-RU (62.5, got '$($runs9[0].decode_conv_tps)')" ($runs9[0].decode_conv_tps -eq "62.5")
 Check "prefill engine invariant under ru-RU (4800.0, got '$($runs9[0].prefill_engine_tps)')" ($runs9[0].prefill_engine_tps -eq "4800.0")
-# a comma-decimal would add an extra column: every data line must have exactly 25 fields
-$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 25) })
-Check "every runs.csv line has exactly 25 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
+# a comma-decimal would add an extra column: every data line must have exactly 28 fields
+$badLines9 = @($runs9raw -split "`r?`n" | Where-Object { $_ -match "\S" -and (($_ -split ",").Count -ne 28) })
+Check "every runs.csv line has exactly 28 fields (got $($badLines9.Count) bad)" ($badLines9.Count -eq 0)
 $samples9 = Get-Content -LiteralPath (Join-Path $dir9.FullName "c8192-p1-direct.samples.csv") -Raw
 Check "samples CSV keeps dot decimals (0.123, 1234.5)" ($samples9 -match "0\.123" -and $samples9 -match "1234\.5")
 # 13 fields per sample line; a comma-decimal would make 14
@@ -281,7 +330,10 @@ $r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args10.txt"); STUB_STDOUT
 Check "exit code 0" ($r.code -eq 0)
 $runs10 = Get-Rows $envOut10
 Check "all rows OK" (@($runs10 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
-Check "decode_tps mean of run lines (56.3, got $($runs10[0].decode_tps))" ($runs10[0].decode_tps -eq "56.3")
+Check "decode_tps aggregate (50.3, got $($runs10[0].decode_tps))" ($runs10[0].decode_tps -eq "50.3")
+Check "decode_conv_tps fixture value (62.5, got $($runs10[0].decode_conv_tps))" ($runs10[0].decode_conv_tps -eq "62.5")
+Check "decode_struct_tps fixture value (48.0, got $($runs10[0].decode_struct_tps))" ($runs10[0].decode_struct_tps -eq "48.0")
+Check "decode_prose_tps fixture value (58.4, got $($runs10[0].decode_prose_tps))" ($runs10[0].decode_prose_tps -eq "58.4")
 Check "gen_tokens sum of decode tokens (10592, got $($runs10[0].gen_tokens))" ($runs10[0].gen_tokens -eq "10592")
 Check "prefill engine NOT_PARSED, never 0 (got $($runs10[0].prefill_engine_tps))" ($runs10[0].prefill_engine_tps -eq "NOT_PARSED")
 Check "prefill wall NOT_PARSED, never 0 (got $($runs10[0].prefill_wall_tps))" ($runs10[0].prefill_wall_tps -eq "NOT_PARSED")
@@ -297,6 +349,9 @@ Check "all rows OK" (@($runs11 | Where-Object { $_.status -ne "OK" }).Count -eq 
 Check "prefill engine tps (4800.0, got $($runs11[0].prefill_engine_tps))" ($runs11[0].prefill_engine_tps -eq "4800.0")
 Check "prefill wall tps separate value (4610.0, got $($runs11[0].prefill_wall_tps))" ($runs11[0].prefill_wall_tps -eq "4610.0")
 Check "decode_tps NOT_PARSED, never 0 (got $($runs11[0].decode_tps))" ($runs11[0].decode_tps -eq "NOT_PARSED")
+Check "decode_conv_tps NOT_PARSED when fixture absent (got $($runs11[0].decode_conv_tps))" ($runs11[0].decode_conv_tps -eq "NOT_PARSED")
+Check "decode_struct_tps NOT_PARSED (got $($runs11[0].decode_struct_tps))" ($runs11[0].decode_struct_tps -eq "NOT_PARSED")
+Check "decode_prose_tps NOT_PARSED (got $($runs11[0].decode_prose_tps))" ($runs11[0].decode_prose_tps -eq "NOT_PARSED")
 Check "gen_tokens NOT_PARSED, never 0 (got $($runs11[0].gen_tokens))" ($runs11[0].gen_tokens -eq "NOT_PARSED")
 
 Write-Host "== case 12: several benchmark runs (reps=2) aggregated correctly =="
@@ -306,7 +361,10 @@ $r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args12.txt"); STUB_STDOUT
 Check "exit code 0" ($r.code -eq 0)
 $runs12 = Get-Rows $envOut12
 Check "all rows OK" (@($runs12 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
-Check "decode_tps mean over 6 run lines (55.6, got $($runs12[0].decode_tps))" ($runs12[0].decode_tps -eq "55.6")
+Check "decode_tps AGGREGATE over 6 run lines (50.0, got $($runs12[0].decode_tps))" ($runs12[0].decode_tps -eq "50.0")
+Check "decode_conv_tps = mean of 2 conv runs (61.2, got $($runs12[0].decode_conv_tps))" ($runs12[0].decode_conv_tps -eq "61.2")
+Check "decode_struct_tps = mean of 2 struct runs (47.8, got $($runs12[0].decode_struct_tps))" ($runs12[0].decode_struct_tps -eq "47.8")
+Check "decode_prose_tps = mean of 2 prose runs (57.7, got $($runs12[0].decode_prose_tps))" ($runs12[0].decode_prose_tps -eq "57.7")
 Check "gen_tokens sum over 6 run lines (21184, got $($runs12[0].gen_tokens))" ($runs12[0].gen_tokens -eq "21184")
 Check "prefill engine mean over 2 runs (4775.0, got $($runs12[0].prefill_engine_tps))" ($runs12[0].prefill_engine_tps -eq "4775.0")
 Check "prefill wall mean over 2 runs (4595.0, got $($runs12[0].prefill_wall_tps))" ($runs12[0].prefill_wall_tps -eq "4595.0")
@@ -319,7 +377,7 @@ Check "exit code 0" ($r.code -eq 0)
 $runs13 = Get-Rows $envOut13
 Check "all rows OK (run lines are valid)" (@($runs13 | Where-Object { $_.status -ne "OK" }).Count -eq 0)
 Check "ttft stays UNAVAILABLE although stdout says 'ttft 42.0 ms' (got $($runs13[0].ttft_ms))" ($runs13[0].ttft_ms -eq "UNAVAILABLE")
-Check "other metrics still parsed (56.3)" ($runs13[0].decode_tps -eq "56.3")
+Check "other metrics still parsed (aggregate 50.3)" ($runs13[0].decode_tps -eq "50.3")
 
 Write-Host "== case 14: changed output format -> PARSE_FAILED, never a successful measurement =="
 $envOut14 = Join-Path $tmp "o14"
@@ -330,7 +388,7 @@ Check "STATUS FAILED printed" ($r.out -match "STATUS: FAILED")
 Check "no STATUS OK anywhere" ($r.out -notmatch "STATUS: OK")
 $runs14 = Get-Rows $envOut14
 Check "every row PARSE_FAILED" (@($runs14 | Where-Object { $_.status -ne "PARSE_FAILED" }).Count -eq 0)
-Check "metrics marked PARSE_FAILED, never numbers (decode got $($runs14[0].decode_tps))" ($runs14[0].decode_tps -eq "PARSE_FAILED" -and $runs14[0].prefill_engine_tps -eq "PARSE_FAILED" -and $runs14[0].gen_tokens -eq "PARSE_FAILED")
+Check "metrics marked PARSE_FAILED, never numbers (decode got $($runs14[0].decode_tps))" ($runs14[0].decode_tps -eq "PARSE_FAILED" -and $runs14[0].prefill_engine_tps -eq "PARSE_FAILED" -and $runs14[0].gen_tokens -eq "PARSE_FAILED" -and $runs14[0].decode_conv_tps -eq "PARSE_FAILED" -and $runs14[0].decode_prose_tps -eq "PARSE_FAILED")
 Check "ttft still UNAVAILABLE (no source)" ($runs14[0].ttft_ms -eq "UNAVAILABLE")
 
 Write-Host "== case 15: invalid values (negative / non-numeric) -> PARSE_FAILED =="
@@ -341,7 +399,18 @@ Check "exit code 1 (invalid values fail the experiment)" ($r.code -eq 1)
 Check "no STATUS OK anywhere" ($r.out -notmatch "STATUS: OK")
 $runs15 = Get-Rows $envOut15
 Check "every row PARSE_FAILED" (@($runs15 | Where-Object { $_.status -ne "PARSE_FAILED" }).Count -eq 0)
-Check "no metric becomes a number or 0 (decode got $($runs15[0].decode_tps))" ($runs15[0].decode_tps -eq "PARSE_FAILED" -and $runs15[0].gen_tokens -eq "PARSE_FAILED")
+Check "no metric becomes a number or 0 (decode got $($runs15[0].decode_tps))" ($runs15[0].decode_tps -eq "PARSE_FAILED" -and $runs15[0].gen_tokens -eq "PARSE_FAILED" -and $runs15[0].decode_conv_tps -eq "PARSE_FAILED" -and $runs15[0].decode_struct_tps -eq "PARSE_FAILED")
+
+Write-Host "== case 16: decode line with tok/s = 0 -> PARSE_FAILED (no NaN/inf aggregate) =="
+$envOut16 = Join-Path $tmp "o16"
+$r = Invoke-PleAb @{ STUB_ARGS_FILE = (Join-Path $tmp "args16.txt"); STUB_STDOUT = (Fx "bench-stdout-zero-tps.txt") } `
+     @("-Model", $model, "-Bench", $stub, "-OutRoot", $envOut16, "-Pairs", "1", "-Contexts", "8192")
+Check "exit 1 (zero tok/s is an invalid value)" ($r.code -eq 1)
+Check "no STATUS OK anywhere" ($r.out -notmatch "STATUS: OK")
+$runs16 = Get-Rows $envOut16
+Check "every row PARSE_FAILED" (@($runs16 | Where-Object { $_.status -ne "PARSE_FAILED" }).Count -eq 0)
+Check "decode_tps PARSE_FAILED, never NaN/0 (got $($runs16[0].decode_tps))" ($runs16[0].decode_tps -eq "PARSE_FAILED")
+Check "per-fixture columns PARSE_FAILED too (got $($runs16[0].decode_struct_tps))" ($runs16[0].decode_struct_tps -eq "PARSE_FAILED")
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 Write-Host ""

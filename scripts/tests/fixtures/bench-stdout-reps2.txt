@@ -3,14 +3,14 @@ basalt-bench  build a4cfc94  power limit 500 W
   run 1 conv    62.5 tok/s, 1200 tokens
   run 1 struct  48.0 tok/s, 8192 tokens
   run 1 prose   58.4 tok/s, 1200 tokens
-  run 1 pp16384 16384 tokens, 4800 t/s engine, 4610 t/s wall
+  run 1 pp@CTX@ @CTX@ tokens, 4800 t/s engine, 4610 t/s wall
   run 2 conv    60.0 tok/s, 1200 tokens
   run 2 struct  47.5 tok/s, 8192 tokens
   run 2 prose   57.0 tok/s, 1200 tokens
-  run 2 pp16384 16384 tokens, 4750 t/s engine, 4580 t/s wall
+  run 2 pp@CTX@ @CTX@ tokens, 4750 t/s engine, 4580 t/s wall
 |    test |  t/s | accept % | draft len |
 |---------|------|----------|-----------|
-| pp16384 | 4775 |        - |         - |
+| pp@CTX@ | 4775 |        - |         - |
 | tg conv |   61 |     91.0 |      3.13 |
 | tg struct |  48 |      0.0 |      0.00 |
 | tg prose |   58 |     90.7 |      3.10 |

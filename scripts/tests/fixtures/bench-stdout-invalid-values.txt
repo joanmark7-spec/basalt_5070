@@ -3,4 +3,4 @@ basalt-bench  build a4cfc94  power limit 500 W
   run 1 conv    -5.0 tok/s, 1200 tokens
   run 1 struct  abc tok/s, 8192 tokens
   run 1 prose   58.4 tok/s, 1200 tokens
-  run 1 pp16384 16384 tokens, 4800 t/s engine, 4610 t/s wall
+  run 1 pp@CTX@ @CTX@ tokens, 4800 t/s engine, 4610 t/s wall

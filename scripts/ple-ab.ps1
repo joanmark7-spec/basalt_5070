@@ -5,9 +5,13 @@
 #     so Windows file-cache warming cannot systematically favour the second mode.
 #   * Every run is a FRESH bench process. Labels say "first-run"/"repeat-run"; this script NEVER
 #     claims a cold OS file cache (that state is not established here) and never clears caches.
-#   * Parameters come from the Swift preset (single source): --kv, --drafter (Swift: dflash2),
-#     --spec, model identity; nothing falls back to an implicit engine default. Contexts default
-#     to short + long points (8192, 32768, 65536) and each is capped by the preset's max-context.
+#   * Parameters come from the Swift preset (single source): model identity, --gpu, --kv,
+#     --drafter (Swift: dflash2), --spec, --vision, --max-running, max-context; nothing falls
+#     back to an implicit engine default. The ONLY preset field not passed as-is is --ple-io:
+#     it is the A/B variable itself (both arms, direct and ram, are passed explicitly).
+#     Contexts default to short + long points (8192, 32768, 65536), each capped by the
+#     preset's max-context; every point runs the REAL prefill length via -p $ctx together
+#     with --max-context $ctx and the fixed decode set -t conv,struct,prose.
 #   * Unique experiment directory: raw stdout, raw stderr, exact command, per-run engine logs
 #     (--logs), sample CSVs, runs.csv, summary.md. Nothing is overwritten.
 #   * Metrics: UNAVAILABLE (no real source for this metric, e.g. ttft_ms) and NOT_PARSED (the
@@ -50,9 +54,20 @@
 #                                ("run N ppD D tokens, E t/s engine, W t/s wall",
 #                                bench_sessions.cpp:315) / tok/s / per run /
 #                                NOT_PARSED when the line is absent; PARSE_FAILED on bad format
-#   decode_tps                  mean tok/s over ALL decode run lines ("run N <name> X tok/s,
-#                                Y tokens", bench_sessions.cpp:287) / tok/s / per run /
-#                                NOT_PARSED when the line is absent; PARSE_FAILED on bad format
+#   decode_tps                  AGGREGATE decode throughput = total generated tokens divided
+#                                by total decode time over ALL decode run lines (each line
+#                                contributes tokens/tok_s seconds; bench_sessions.cpp:287) /
+#                                tok/s / per run / NOT_PARSED when the line is absent;
+#                                PARSE_FAILED on bad format. NOT a mean of fixture speeds -
+#                                the per-fixture numbers live in their own columns
+#   decode_conv_tps,
+#   decode_struct_tps,
+#   decode_prose_tps            each fixture's own tok/s, mean over that fixture's run lines
+#                                (the same per-test mean the bench report table shows) / tok/s /
+#                                per run / NOT_PARSED when the fixture did not run;
+#                                PARSE_FAILED on bad format. A decode line with tok/s <= 0 is
+#                                an invalid value -> PARSE_FAILED (it would poison the
+#                                aggregate division with NaN/infinity)
 #   gen_tokens                   ACTUAL generated tokens: sum over the bench decode run lines
 #                                ("run N <test> X tok/s, Y tokens", bench_sessions.cpp:287);
 #                                per run / NOT_PARSED when the output lacks them. Generation
@@ -86,7 +101,7 @@ function Read-SwiftPreset([string]$presetPath) {
     $j = $text | ConvertFrom-Json
     $m0 = $j.models[0]
     if (-not $m0) { throw "preset $presetPath has models[0]" }
-    foreach ($f in @("model", "kv", "drafter", "spec", "max-context")) {
+    foreach ($f in @("model", "kv", "drafter", "spec", "max-context", "gpu", "vision", "max-running", "ple-io")) {
         $v = $m0.$f
         if (-not $v -and $v -ne 0) { throw "preset $presetPath has models[0].$f" }
     }
@@ -97,6 +112,10 @@ function Read-SwiftPreset([string]$presetPath) {
         drafter    = "$($m0.drafter)"
         spec       = [int]$m0.spec
         maxContext = [int]$m0.'max-context'
+        gpu        = "$($m0.gpu)"
+        vision     = "$($m0.vision)"
+        maxRunning = "$($m0.'max-running')"
+        pleIo      = "$($m0.'ple-io')"   # validated as present; the A/B arm overrides it
     }
 }
 
@@ -291,12 +310,18 @@ function Parse-BenchText([string]$path) {
     #   * a metric whose line is absent -> NOT_PARSED (never 0, never a guess);
     #   * ttft_ms: the text output has no TTFT line (first_token_s exists only in -o json),
     #     so it stays UNAVAILABLE unless a strict "ttft N ms" line is actually present;
-    #   * decode_tps = mean tok/s over ALL decode run lines (bench repeats per -r);
-    #     prefill_engine_tps / prefill_wall_tps = means over prefill lines, engine and
+    #   * decode_tps = AGGREGATE total decode tokens / total decode time (each run line
+    #     contributes tokens/tok_s seconds) - NOT a mean of fixture speeds;
+    #   * decode_conv_tps / decode_struct_tps / decode_prose_tps = each fixture's own
+    #     tok/s, mean over that fixture's run lines (the bench report's per-test mean);
+    #   * a decode line with tok/s <= 0 is an INVALID value -> PARSE_FAILED (it would
+    #     poison the aggregate division with NaN/infinity);
+    #   * prefill_engine_tps / prefill_wall_tps = means over prefill lines, engine and
     #     wall kept SEPARATE; gen_tokens = SUM of decode tokens; numbers formatted with
     #     InvariantCulture (dot decimal), never the locale's separator.
     $r = @{ ok = $false; ttft = "UNAVAILABLE"; pf_engine = "NOT_PARSED"; pf_wall = "NOT_PARSED";
-            decode = "NOT_PARSED"; gen = "NOT_PARSED" }
+            decode = "NOT_PARSED"; conv = "NOT_PARSED"; struct = "NOT_PARSED"; prose = "NOT_PARSED";
+            gen = "NOT_PARSED" }
     if (-not (Test-Path -LiteralPath $path)) { return $r }
     $t = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
     if ([string]::IsNullOrEmpty($t)) { return $r }
@@ -305,8 +330,10 @@ function Parse-BenchText([string]$path) {
     $reDec = [regex]'^\s*run\s+(\d+)\s+([A-Za-z][A-Za-z0-9_]*)\s+([0-9]+(?:\.[0-9]+)?)\s+tok/s,\s*([0-9]+)\s+tokens\s*$'
     $reTtft = [regex]'^\s*ttft\s+([0-9]+(?:\.[0-9]+)?)\s+ms\s*$'
     $reRun = [regex]'^\s*run\b'
-    $dtps = New-Object System.Collections.Generic.List[double]
+    $byName = @{}                 # fixture name -> List[double] of its tok/s values
     $dtok = [long]0
+    $dtime = 0.0                  # total decode seconds: sum of tokens/tok_s per run line
+    $dcount = 0
     $pe = New-Object System.Collections.Generic.List[double]
     $pw = New-Object System.Collections.Generic.List[double]
     $runSeen = 0; $bad = $false
@@ -323,22 +350,34 @@ function Parse-BenchText([string]$path) {
         }
         $m = $reDec.Match($ln)
         if ($m.Success) {
-            [void]$dtps.Add([double]::Parse($m.Groups[3].Value, $inv))
-            $dtok += [long]::Parse($m.Groups[4].Value, $inv)
+            $tps = [double]::Parse($m.Groups[3].Value, $inv)
+            $tok = [long]::Parse($m.Groups[4].Value, $inv)
+            if ($tps -le 0) { $bad = $true; continue }   # invalid value: would poison the division
+            $fname = $m.Groups[2].Value
+            if (-not $byName.ContainsKey($fname)) { $byName[$fname] = New-Object System.Collections.Generic.List[double] }
+            [void]$byName[$fname].Add($tps)
+            $dtok += $tok
+            $dtime += ($tok / $tps)
+            $dcount++
             continue
         }
         $bad = $true    # a "run ..." line in a format this parser does not know
     }
+    if ($dcount -gt 0 -and $dtime -le 0) { $bad = $true }   # every run had 0 tokens: no aggregate
     if ($runSeen -eq 0 -or $bad) {
-        $r.decode = "PARSE_FAILED"; $r.gen = "PARSE_FAILED"
-        $r.pf_engine = "PARSE_FAILED"; $r.pf_wall = "PARSE_FAILED"
+        foreach ($k in @("decode", "gen", "pf_engine", "pf_wall", "conv", "struct", "prose")) { $r[$k] = "PARSE_FAILED" }
         return $r
     }
     $r.ok = $true
-    if ($dtps.Count -gt 0) {
-        $sum = 0.0; foreach ($v in $dtps) { $sum += $v }
-        $r.decode = Format-Inv ($sum / $dtps.Count) "F1"
+    if ($dcount -gt 0) {
+        $r.decode = Format-Inv ($dtok / $dtime) "F1"      # aggregate: total tokens / total time
         $r.gen = $dtok.ToString($inv)
+        foreach ($fn in @("conv", "struct", "prose")) {
+            if ($byName.ContainsKey($fn) -and $byName[$fn].Count -gt 0) {
+                $sum = 0.0; foreach ($v in $byName[$fn]) { $sum += $v }
+                $r[$fn] = Format-Inv ($sum / $byName[$fn].Count) "F1"
+            }
+        }
     }
     if ($pe.Count -gt 0) {
         $se = 0.0; foreach ($v in $pe) { $se += $v }
@@ -364,13 +403,19 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode, [int]$ctx) 
     $logsDir = Join-Path $runRoot "logs\$tag"
     New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
-    # preset-driven parameters, passed explicitly (no implicit engine defaults).
+    # preset-driven parameters, passed explicitly (no implicit engine defaults):
+    # model, gpu, kv, max-context, drafter, spec, vision, max-running all come from
+    # presets/qwen4-5070.json; --ple-io is the A/B variable (the $mode arm of the pair).
+    # -p $ctx runs the REAL prefill length of this point (the bench prints run N pp<ctx>
+    # ...) next to --max-context $ctx; -t keeps the fixed decode set conv,struct,prose.
     # No generation-length flag: the bench's decode length is its per-fixture kDecode
     # (bench_common.hpp:114); the ACTUAL generated tokens are recorded per run in
     # runs.csv gen_tokens (code review fix #2 - the old --max-new was an engine flag
     # that never reached the bench's decode requests: bench_main.cpp does not parse it).
-    $argList = @("--model", $Model, "--kv", $Kv, "--drafter", $Drafter, "--ple-io", $mode,
-                 "--max-context", "$ctx", "--spec", "$Spec")
+    $argList = @("--model", $Model, "--gpu", $PresetCfg.gpu, "--kv", $Kv, "--drafter", $Drafter,
+                 "--ple-io", $mode, "--max-context", "$ctx", "--vision", $PresetCfg.vision,
+                 "--max-running", $PresetCfg.maxRunning, "--spec", "$Spec",
+                 "-p", "$ctx", "-t", "conv,struct,prose")
     if ($Seed -gt 0) { $argList += @("--seed", "$Seed") }
     if ($ExtraBenchArgs) { $argList += $ExtraBenchArgs }
     $argList += @("--logs", $logsDir)
@@ -434,9 +479,9 @@ function Invoke-OneRun([int]$pair, [int]$orderInPair, [string]$mode, [int]$ctx) 
     elseif ($samplerOk -ne "OK") { $status = "MEASUREMENT_INCOMPLETE" }
     if ($status -ne "OK") { $script:Failures++ }
 
-    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},{23},{24}" -f `
+    $row = ("{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},{23},{24},{25},{26},{27}" -f `
         $pair, $orderInPair, $mode, $ctx, (Csv-Escape $tag), "fresh-process", (Csv-Escape $cacheState), $exitCode, (Csv-Escape $status), `
-        $p.ttft, $p.pf_engine, $p.pf_wall, $p.decode, $p.gen, `
+        $p.ttft, $p.pf_engine, $p.pf_wall, $p.decode, $p.conv, $p.struct, $p.prose, $p.gen, `
         (Get-NumericPeak $samples 'process_working_set_bytes'), `
         (Get-NumericPeak $samples 'process_private_bytes'), `
         (Get-CounterDelta $samples 'process_page_faults_total'), `
@@ -462,7 +507,7 @@ foreach ($ctx in $Contexts) {
 
 # ---- outputs -----------------------------------------------------------------
 $runsCsv = Join-Path $runRoot "runs.csv"
-"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_engine_tps,prefill_wall_tps,decode_tps,gen_tokens,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
+"pair,pair_order_in_pair,mode,max_context,run_tag,process_state,cache_state,exit_code,status,ttft_ms,prefill_engine_tps,prefill_wall_tps,decode_tps,decode_conv_tps,decode_struct_tps,decode_prose_tps,gen_tokens,process_working_set_bytes_peak,process_private_bytes_peak,process_page_faults_delta,system_commit_used_bytes_peak,system_available_ram_bytes_min,system_page_reads_per_sec_peak,disk_read_bytes_per_sec_system_peak,gpu_mem_used_mib_peak,gpu_util_percent_peak,sampler,stdout_path" |
     Out-File -Encoding ascii $runsCsv
 $script:Rows | ForEach-Object { $_ | Out-File -Append -Encoding ascii $runsCsv }
 
@@ -473,7 +518,7 @@ $summary = Join-Path $runRoot "summary.md"
     "",
     "- model: ``$Model``",
     "- preset: ``$Preset`` (single source of kv/drafter/spec/model; identity source unless -Model given)",
-    "- preset parameters passed explicitly: --kv $Kv --drafter $Drafter --spec $Spec (no implicit engine defaults)",
+    "- preset parameters passed explicitly: --gpu $($PresetCfg.gpu) --kv $Kv --drafter $Drafter --spec $Spec --vision $($PresetCfg.vision) --max-running $($PresetCfg.maxRunning) (no implicit engine defaults); --ple-io is the A/B variable ($mode arm of this pair)",
     "- bench: ``$Bench``",
     "- contexts: $ctxList (each <= preset max-context $($PresetCfg.maxContext)); --seed $Seed (identical in both modes; only --ple-io differs)",
     "- generation length: the bench's per-fixture kDecode (bench_common.hpp:114: conv 1200, struct 8192, prose 1200 tokens) - no CLI length flag exists for the bench; the ACTUAL generated token count of every run is recorded in runs.csv `gen_tokens` (NOT_PARSED when the output lacks the run lines)",
@@ -484,7 +529,8 @@ $summary = Join-Path $runRoot "summary.md"
     "- runs: $($script:Rows.Count), failures: $($script:Failures)",
     "- files: runs.csv, ``*.samples.csv`` (1 Hz), ``*.stdout.log``, ``*.stderr.log``, ``*.command.txt``, ``logs\`` (engine logs via --logs)",
     "- values: UNAVAILABLE = no real source for this metric on this run (ttft_ms: bench text output has no TTFT line); NOT_PARSED = the metric's line is absent from output; PARSE_FAILED = stdout has no recognizable bench run lines (or a malformed one) - never a successful measurement; 0 = real measured zero. They are never interchanged.",
-    "- bench metrics from stdout: decode_tps = mean tok/s over `run N <name> X tok/s, Y tokens` (bench_sessions.cpp:287); prefill_engine_tps / prefill_wall_tps = means over `run N ppD D tokens, E t/s engine, W t/s wall` (:315), engine and wall kept SEPARATE; gen_tokens = sum of decode tokens; all InvariantCulture (dot decimal).",
+    "- prefill length: each point runs -p $ctx (the real 'run N pp<ctx> ...' line) next to --max-context $ctx; decode set fixed by -t conv,struct,prose",
+    "- bench metrics from stdout: decode_tps = AGGREGATE total decode tokens / total decode time over 'run N <name> X tok/s, Y tokens' (bench_sessions.cpp:287) - NOT a mean; decode_conv_tps / decode_struct_tps / decode_prose_tps = each fixture's own tok/s (mean over its runs); prefill_engine_tps / prefill_wall_tps = means over 'run N ppD D tokens, E t/s engine, W t/s wall' (:315), engine and wall kept SEPARATE; gen_tokens = sum of decode tokens; all InvariantCulture (dot decimal).",
     "- status MEASUREMENT_INCOMPLETE = the sampler job failed or its CSV is invalid: the run's counters are unusable and the experiment exits nonzero; it is never reported as OK.",
     "- status PARSE_FAILED = bench stdout format not recognized (unsupported or changed output): metrics unusable, the experiment exits nonzero; it is never reported as OK.",
     "- CSV numbers are InvariantCulture (dot decimal) regardless of the Windows display locale.",

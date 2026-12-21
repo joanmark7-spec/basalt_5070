@@ -615,3 +615,63 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(code, 400)
                 self.assertIn("reasoning_budget_tokens", b["error"]["message"])
         self.assertEqual(self.engine.prompts, [])
+
+    # --- the owner's minimum output floor (contract): on the Anthropic and Responses layers a cap below 2048
+    # --- is raised to 2048 and an absent cap becomes 4096, so max_tokens: 1 with reasoning on can never end
+    # --- "max tokens reached while thinking". Chat Completions is deliberately not floored (the tests above
+    # --- pin its small-max_tokens behavior).
+
+    HINT = "max tokens reached while thinking"
+
+    def test_anthropic_max_tokens_one_still_finishes_the_thinking(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code, b = self.post("/v1/messages", {"model": "basalt", "max_tokens": 1, "stream": stream,
+                                                         "thinking": {"type": "enabled", "budget_tokens": 30},
+                                                         "messages": [{"role": "user", "content": "2+2?"}]})
+                self.assertEqual(code, 200, b)
+                self.assertNotIn(self.HINT, out.getvalue(), out.getvalue())
+                if stream:
+                    evs = [json.loads(line[6:]) for line in b.splitlines() if line.startswith("data: ")]
+                    self.assertEqual(evs[-2]["delta"]["stop_reason"], "end_turn")
+                    text = "".join(e["delta"].get("text", "") for e in evs
+                                   if e["type"] == "content_block_delta" and e["delta"]["type"] == "text_delta")
+                else:
+                    self.assertEqual(b["stop_reason"], "end_turn")
+                    text = "".join(x.get("text", "") for x in b["content"] if x["type"] == "text")
+                self.assertEqual(text, ThinkingEngine.ANSWER)
+                self.assertGreaterEqual(max(self.engine.caps), 1000, self.engine.caps)   # never the client's 1
+
+    def test_anthropic_absent_max_tokens_is_the_4096_floor(self):
+        self.engine.max_context = 8192                       # room for 4096 above the prompt
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code, b = self.post("/v1/messages", {"model": "basalt",
+                                                 "messages": [{"role": "user", "content": "2+2?"}]})
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["stop_reason"], "end_turn")
+        self.assertIn("output cap 4096", out.getvalue(), out.getvalue())   # the floor, not the whole context
+        with contextlib.redirect_stdout(out):
+            code, b = self.post("/v1/responses", {"model": "basalt", "input": "2+2?"})
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["status"], "completed", b)
+        self.assertIn("output cap 4096", out.getvalue(), out.getvalue())
+
+    def test_responses_max_output_tokens_one_still_finishes(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code, b = self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "stream": stream,
+                                                          "max_output_tokens": 1, "reasoning_budget_tokens": 30})
+                self.assertEqual(code, 200, b)
+                self.assertNotIn(self.HINT, out.getvalue(), out.getvalue())
+                if stream:
+                    evs = [json.loads(line[6:]) for line in b.splitlines() if line.startswith("data: ")]
+                    self.assertEqual(evs[-1]["type"], "response.completed", evs[-1]["type"])
+                else:
+                    self.assertEqual(b["status"], "completed", b)
+                    self.assertIsNone(b["incomplete_details"])
+                self.assertGreaterEqual(max(self.engine.caps), 1000, self.engine.caps)   # never the client's 1

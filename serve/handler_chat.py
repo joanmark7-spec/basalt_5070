@@ -17,7 +17,7 @@ from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import ContextOverflow, primed
+from serve.prompt import CTX_SLACK, ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
@@ -25,6 +25,22 @@ from serve.handler_body import _checked_max_tokens, _clean_log_token
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+
+# The minimum output floor (Anthropic and Responses layers): a reply needs room to close its thinking and
+# answer, so an absent cap (None) becomes 4096 and a cap below OUTPUT_FLOOR_MIN is raised to it - the owner's
+# fix for "max tokens reached while thinking" on max_tokens: 1. The OpenAI chat path and the explicit 0/-1
+# "rest of the context" convention keep their meaning (its tests pin small max_tokens behavior).
+OUTPUT_FLOOR_MIN = 2048
+OUTPUT_FLOOR_ABSENT = 4096
+
+
+def _floored_cap(cap: int, room: int) -> int:
+    """The floor for a PRESENT cap once the prompt is measured: raise it to OUTPUT_FLOOR_MIN, never past the
+    room the overflow check allows (a one-token room keeps answering with the cap it was given). An absent
+    cap stays 0 through the overflow check and is floored to at most OUTPUT_FLOOR_ABSENT afterwards."""
+    if 0 < cap < OUTPUT_FLOOR_MIN:
+        return min(max(cap, OUTPUT_FLOOR_MIN), room)
+    return cap
 
 
 class ChatRoutes:
@@ -246,8 +262,13 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
         try:
-            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
-                                                 image_access=self._image_access())
+            cap = req.get("max_output_tokens")
+            ids, thinking, max_new = self.svc.prepare(messages, tools, kw, cap or 0,
+                                                      force=force, image_access=self._image_access())
+            if cap is None:
+                max_new = min(max_new, OUTPUT_FLOOR_ABSENT)   # absent: at most 4096, the room if it is smaller
+            else:
+                max_new = _floored_cap(max_new, self.svc.engine.max_context - CTX_SLACK - len(ids))
         except ResponsesError:
             raise
         except ValueError as e:                          # too long for the context, or an image without vision
@@ -281,6 +302,12 @@ class ChatRoutes:
         self.svc.load()
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
+        # the floor after the overflow check: the client's cap decided the 400 wording, the floor only lifts
+        # a present cap that fits (never past the room), and an absent cap to at most 4096
+        if req.get("max_tokens") is None:
+            max_new = min(max_new, OUTPUT_FLOOR_ABSENT)
+        else:
+            max_new = _floored_cap(max_new, self.svc.engine.max_context - CTX_SLACK - len(ids))
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         events = primed(self.svc.monitor.capture(

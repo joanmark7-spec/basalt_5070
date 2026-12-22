@@ -23,7 +23,9 @@ $files = @(
     "scripts/verify-model.ps1",
     "scripts/tests/test-ple-ab.ps1",
     "scripts/tests/test-trace.ps1",
-    "scripts/tests/test-ps1-syntax.ps1"
+    "scripts/tests/test-ps1-syntax.ps1",
+    "scripts/windows-release-build.ps1",
+    "scripts/windows-rtx5070-validation.ps1"
 )
 
 Write-Host "== AST parse of changed PowerShell files =="

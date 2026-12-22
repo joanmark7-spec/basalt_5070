@@ -77,13 +77,25 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   `a9bf04da836da544ceb0ecc9821bacdf8a1600ad` = remote branch SHA ✓,
   `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
   state = open ✓ — no discrepancy.
+- Push #8 (Final Closure Pass, findings 1-3: S1 PLE-selection rule + this
+  history correction): non-force fast-forward `a9bf04da8..497842d33`, exit 0
+  (2 commits: 3-document S1 rule, handoff corrections);
+  `ls-remote` = `497842d339507de2b1ee0c9daaa3efc80a78ad1d` (exit 0).
+- PR #1 verification after push #8 — BOTH responses reported: the first
+  cache-busted query (api_exit 0) returned the previous
+  `a9bf04da836da544ceb0ecc9821bacdf8a1600ad` (edge-cache lag); the retry after
+  8 s (api_exit 0, `updated_at` 2026-12-22T15:06:06Z) returned `headRefOid` =
+  `497842d339507de2b1ee0c9daaa3efc80a78ad1d` = remote branch SHA ✓,
+  `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
+  state = open ✓ — no discrepancy; no PR metadata was modified and no history
+  rewritten.
 - Self-reference limitation (stated accurately): **no file can contain the SHA of
   the commit that holds that file** — the SHA is computed over the file's bytes,
   so writing it in would change it. Record commits therefore cite the previous
-  push's exact range and head (`9e5a8db26..a9bf04da8` above); each record commit
-  is itself docs-only on top of the head it records, and the definitive current
-  head is always read with `git ls-remote` (restated in the session's final
-  message). Any push made after this record follows the same pattern.
+  push's exact range and head (`9e5a8db26..a9bf04da8` above; `a9bf04da8..497842d33`
+  for the closure pass); each record commit is itself docs-only on top of the
+  head it records, and the definitive current head is always read with
+  `git ls-remote` (restated in the session's final message).
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 

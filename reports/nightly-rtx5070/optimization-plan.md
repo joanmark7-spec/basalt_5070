@@ -2,20 +2,24 @@
 
 Ground rules: this document contains **hypotheses only — no code**. Every
 "candidate" is something to MEASURE on the owner's PC under the runbook
-(`windows-rtx5070-runbook.md`), never something asserted to be a win. Grades:
-(A) = proven by this session's code reading (see `model-compatibility.md`),
-(B) = repo document/plan suggestion, (C) = speculation. No performance claim
-without the target model on the target GPU.
+(`windows-rtx5070-runbook.md`), never something asserted to be a win. Evidence
+grades follow the agreed scheme (corrective pass): **A** = covered by a test
+actually run during this mission (logs retained under
+`/home/user/evidence-logs/`); **B** = code path found, not runtime-tested —
+the grade static code discovery alone earns; **C** = not found or unclear.
+Hypothesis rows below are additionally tagged: (B-plan) = suggested by a repo
+document, (C) = speculation. No performance claim without the target model on
+the target GPU.
 
 ## 1. Dropped candidates — A5 shows they already exist (do not build)
 
 | Naive candidate | Status | Evidence |
 |---|---|---|
-| Add CUDA-graph decode capture | **EXISTS (A)** | `include/basalt/core/graph.hpp:45,80-81`, `window_sync.hpp:39-41` |
-| Add async expert prefetch | **EXISTS (A)** | `expert_source.hpp:177,585`, `kernels/cpu/pool.hpp:223-236` |
-| Add prefill batching (separate from `--prefill`) | **EXISTS (A)** | `qwen4exp/load/cache_fill.cpp:184-238`, `cli/kv_batch.hpp`, `load/prefill.cpp:32` |
-| Separate expert placement from resident budget | **EXISTS (A)** | `model_file.hpp:129` + `expert_layout.cpp` vs `--resident-experts` (`flags.toml:279`) + `device.hpp:49,72` |
-| Add NVFP4/INT8/IQ4_NL/FP8-hc/MTP/DFlash2 support | **EXISTS (A)** | A5 component table |
+| Add CUDA-graph decode capture | **EXISTS (B)** | `include/basalt/core/graph.hpp:45,80-81`, `window_sync.hpp:39-41` |
+| Add async expert prefetch | **EXISTS (B)** | `expert_source.hpp:177,585`, `kernels/cpu/pool.hpp:223-236` |
+| Add prefill batching (separate from `--prefill`) | **EXISTS (B)** | `qwen4exp/load/cache_fill.cpp:184-238`, `cli/kv_batch.hpp`, `load/prefill.cpp:32` |
+| Separate expert placement from resident budget | **EXISTS (B)** | `model_file.hpp:129` + `expert_layout.cpp` vs `--resident-experts` (`flags.toml:279`) + `device.hpp:49,72` |
+| Add NVFP4/INT8/IQ4_NL/FP8-hc/MTP/DFlash2 support | **EXISTS (B)** — except the convert-side NVFP4/IQ4_NL-PLE/MTP tests actually run this mission (grade A there; see `model-compatibility.md`) | A5 component table |
 
 These become **measure-and-tune** items in §2, not implementation items.
 
@@ -25,9 +29,9 @@ Source of the ordering: `docs/fork-5070/SM120_OPTIMIZATION_ROADMAP.md` §3 (grad
 — the plan's own impact ratings, unmeasured). Each row names the runbook experiment
 that tests it; none is implemented here.
 
-| # | Hypothesis (B unless noted) | Knob / mechanism | Tested by | Drop condition |
+| # | Hypothesis (B-plan unless noted; C = speculation) | Knob / mechanism | Tested by | Drop condition |
 |---|---|---|---|---|
-| 1 | **P0** Expert residency on 12 GB dominates: more resident experts (or NVFP4-vs-INT8 KV) raises tok/s at long context | `--resident-experts`, `--kv int8|nvfp4` (BASELINE B3) | runbook X1 stages | A5-confirmed mechanism exists but measurement shows no residency pressure |
+| 1 | **P0** Expert residency on 12 GB dominates: more resident experts (or NVFP4-vs-INT8 KV) raises tok/s at long context | `--resident-experts`, `--kv int8|nvfp4` (BASELINE B3) | runbook **X10** (resident ladder — kept SEPARATE from X1) | A5 mechanism is grade B (found, not tested) and measurement shows no residency pressure |
 | 2 | **P0** PLE IO mode is the second lever: `direct` (NVMe) vs `ram` trades10.7 GiB RAM for read latency | `--ple-io direct|ram` (BASELINE B5) | runbook X4 | NVMe measured fast enough that RAM buys <1% |
 | 3 | **P0** IQ4_NL PLE quant vs Q8_0: memory saved vs quality — **PACK-TIME only**: `--ple-q` lives in `tools/convert/convert.py:656` (convert), it is NOT an engine flag | pack rebuild (quant-change territory: owner project after baseline, never this runbook) | owner A/B after baseline (roadmap §4) | KLD/top-1 regression beyond the doc's published numbers |
 | 4 | **P1** NVFP4 tensor-core path efficiency (profile first) | kernels (needs ncu profile) | runbook X5 (profile gate) | profile shows <10% time in NVFP4 GEMMs |
@@ -35,8 +39,8 @@ that tests it; none is implemented here.
 | 6 | **P3** Drafter choice: off / MTP / DFlash2 / DMTP (accept rate vs overhead) | `--spec0`, `--drafter mtp|dflash2` (B1/B2/B4) | runbook X1 stage comparisons | accept-rate gain < overhead on measured data |
 | 7 | **P4** Runtime overhead: graph/alloc/sampling/CPU-loop share | existing graph machinery (§1) | runbook X5 | profile shows overhead <5% |
 | 8 | **P0-adjacent** CPU pool sizing on 6P+8E: `--pool-workers`, `--pool-affinity pcores` | BASELINE B6/B7 | runbook X1 tuning stage | auto setting already at measured optimum |
-| 9 | Prefill chunking for NVFP4 blobs: `--prefill auto:N` (auto picks 32768 for >1.5 MiB expert blobs) | `flags.toml:278-280` (A: flag exists; benefit = C) | runbook X1 prefill stage | auto already optimal at 16K/32K/128K depths |
-| 10 | `--prefill-cpu-share` (default 0.6) on the 14600KF | `flags.toml:371-372` (A: flag exists; benefit = C) | runbook X4 (shares the PLE run) | CPU share movement changes <2% |
+| 9 | Prefill chunking for NVFP4 blobs: `--prefill auto:N` (auto picks 32768 for >1.5 MiB expert blobs) | `flags.toml:278-280` (flag existence = B, parser line found; benefit = C) | runbook X1 S1/S2 (and X7 ladder) | auto already optimal at the measured cells |
+| 10 | `--prefill-cpu-share` (default 0.6) on the 14600KF | `flags.toml:371-372` (B: flag exists; benefit = C) | runbook X4 (shares the PLE run) | CPU share movement changes <2% |
 
 Quality guard for every row: `docs/precision/qwen4-35b-a3b.md` KLD/top-1 must not
 worsen (BASELINE §5 criterion); tool-calling regressions in a real Claude Code

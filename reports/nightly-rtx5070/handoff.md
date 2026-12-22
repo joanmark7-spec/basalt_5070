@@ -115,8 +115,10 @@ against declared 2.5.3 — pip warning only, exit 0.
 | `cmake --list-presets=all` | **exit 0** (Linux include parsed; Windows.json JSON-valid — schema check owner-side) | in-session |
 | Contract core (thinking + contract + salty + check_file_lines), after corrective pass | **79 passed, 142 subtests, exit 0** | `/home/user/evidence-logs/targeted-core.log` |
 | Convert targeted (checkpoint + qwen4moe checkpoint: PLE / NVFP4 / MTP) | **80 passed, 2 skipped, 22 subtests, exit 0** | `/home/user/evidence-logs/convert-targeted.log` |
-| P1-10 byte-400 test (both trees) | fork **2 passed** / upstream **2 passed**, cmp exit 0, 2760 B each | `byte400-fork-run.log`, `byte400-upstream-run.log`, `byte400-{fork,upstream}.txt` |
-| ps1-syntax battery after the P0 rewrite | **21 passed, 0 failed, exit 0** (AST parse OK) | `/home/user/evidence-logs/ps1-battery.log` |
+| P1-10 byte-400 test (both trees) | fork **1 passed** / upstream **1 passed** — one test, green in BOTH tree-runs (2 passed runs total), cmp exit 0, 2760 B each | `byte400-fork-run.log`, `byte400-upstream-run.log`, `byte400-{fork,upstream}.txt` |
+| ps1-syntax battery after the P0 rewrite, re-run after the final audit edits | **21 passed, 0 failed, exit 0** both times (AST parse OK) | `/home/user/evidence-logs/ps1-battery.log`, `ps1-battery-final.log` |
+| Final-audit targeted re-run (contract + thinking budget + salty + check_file_lines + byte-400 dump) | **80 passed, 142 subtests, exit 0** | `/home/user/evidence-logs/final-targeted.log` |
+| Validation-script behavior smokes (Linux, no GPU, read-only): mandatory telemetry missing → **exit 4**; existing `-OutFile` → **exit 2**; `-OutFile` outside `-LogDir` → **exit 2**; two mode switches → **exit 2** (refusal message); stderr clean after the `modeCount` cast fix | `/home/user/evidence-logs/final-smoke*/` |
 | P2-12 baseline reproduction at `cd7cf7641` (temp worktree, same venv) | **4 failed, 17 passed, 3 subtests** — same four `test_parts` IDs as current tree | `parts-baseline-cd7cf7641.log`; current tree: `parts-after-current.log` |
 | Full suite **after corrective pass** (`pytest -v serve tools --ignore=tools/quality_suite/test_score.py`) | **collected 3480; 4 failed, 3419 passed, 58 skipped, 6021 subtests, 592.36 s, EXIT=1** — all 4 in `tools/convert/test_parts.py` (3 direct + 1 SUBFAILED `tail_empty`), byte-400 test collected | `/home/user/evidence-logs/after-full-pytest-v.log` |
 | Collection: baseline `cd7cf7641` vs after (A2 → corrective) | **3477 → 3479 (+2 = `test_max_tokens_contract.py`) → 3480 (+1 = `test_a2_byte400_dump.py`)** | temp worktree + `--collect-only`, exit 0 |
@@ -231,8 +233,9 @@ X9 `--pool-workers`/`--pool-affinity p-cores` (`:382`, `:384`).
 
 **X1 restored to its original definition** (corrective pass): Stage 1 =
 `--ple-io direct|ram` × `--prefill auto|8192` × context 16K/64K (8 cells × 3 repeats);
-Stage 2 = prefill 4096/6144/16384 for the winning PLE mode; Stage 3 = top two
-configs, 5 measured repeats, ABBA interleaving; pre-registered winner rule
+Stage 2 = prefill 4096/6144/16384 for the winning PLE mode at BOTH context
+sizes (16K and 64K); Stage 3 = top two configs, each measured at BOTH context
+sizes, 5 measured repeats per context, ABBA interleaving; pre-registered winner rule
 (64K prefill throughput primary, 16K guardrail, spread gate, `needs more data`
 fallback) in runbook R8. The **resident-experts experiment is separate (X10)** and
 never substitutes for X1. X5 (ncu) is owner-side only (external tool, UNVERIFIED by
@@ -246,11 +249,14 @@ agent).
 3. Target pack identity/size/SHA (`Swift-Qwen4-35B-A3B-NVFP4.basalt`, size example
    `34330883482`, SHA `e8b3afdd…` from the card) — verify in runbook R3.
 4. R0b: the owner's existing **8085** server args vs `presets/qwen4-5070.json` rows.
-5. R6: `-VramThresholdMiB` choice from the R5 idle median.
+5. R6: owner's idle-gate tolerances `-IdleUtilTolerancePct` / `-IdleVramToleranceMiB` (both required, >= 0) chosen from the R5 idle
+   reference medians (the old `-VramThresholdMiB` parameter no longer exists).
 6. BASELINE.md B7 `--pool-affinity pcores` vs parser `p-cores` (`flags.toml:384`) —
    parser wins in the runbook; the doc row is stale [OWNER CONFIRM].
 7. BASELINE.md §0 `cmake --workflow … -DBASALT_MODELS=…` vs `cmake --workflow` taking
-   no `-D` (grade A: root `CMakePresets.json`) — doc left unedited, outside file list.
+   no `-D` (grade B — static reading of root `CMakePresets.json`; static-only never
+   earns A; `cmake --list-presets=all` ran exit 0 but does not prove this claim) —
+   doc left unedited, outside file list.
 8. X1 ladder points (runbook R8 pre-registration card).
 9. Whether the target pack ships vision weights (A5 row).
 
@@ -279,12 +285,31 @@ Risks:
 
 ## 12. Safe owner steps (never destructive)
 
-```bat
-git fetch fork
-git merge --ff-only fork/nightly/rtx5070-optimization   (or: git pull --ff-only fork nightly/rtx5070-optimization)
-```
-Fast-forward only — if it ever refuses, STOP and ask; never force, never rebase, never
-merge into `qwen4-5070`. Review via PR #1. Do not push upstream.
+**Git safety rules — hard requirements:**
+
+1. **Never run `git merge` without first explicitly switching to the branch and
+   verifying it.** Step A, always before any merge:
+
+   ```bat
+   git switch nightly/rtx5070-optimization
+   git branch --show-current
+   ```
+
+   **HARD STOP:** if `git branch --show-current` does not print exactly
+   `nightly/rtx5070-optimization`, do **not** merge, do **not** proceed — the
+   branch differs; stop and ask.
+
+2. Only after that verification, step B (fast-forward only):
+
+   ```bat
+   git fetch fork
+   git merge --ff-only fork/nightly/rtx5070-optimization   (or: git pull --ff-only fork nightly/rtx5070-optimization)
+   ```
+
+   If the fast-forward ever refuses, STOP and ask.
+
+3. **Never** merge into `qwen4-5070`, **never** rebase, **never** force-push,
+   never push upstream. Review via PR #1.
 
 ## 13. Owner verification checklist (explicit)
 
@@ -294,7 +319,8 @@ merge into `qwen4-5070`. Review via PR #1. Do not push upstream.
    "after" run — expect the same profile: only `tools/convert/test_parts.py`
    failing (proven pre-existing), everything else green; targeted runs:
    contract+thinking+salty+check_file_lines = 79 passed/142 subtests, convert
-   targeted = 80 passed/22 subtests, byte-400 dump test = 1 passed.
+   targeted = 80 passed/22 subtests, byte-400 dump test = 1 passed per tree (run it
+   once per tree for the comparison — both runs pass).
 3. `cmake --list-presets=all` on **Windows** (schema-validates `Windows.json` after A4).
 4. Build via runbook R2 (`cmake --workflow --preset qwen4-5070`).
 5. Pack verify R3 (size/SHA vs card).

@@ -1,6 +1,13 @@
 # A7 — Handoff: Basalt RTX 5070 fork (Part A, repository-only)
 
-## 1. Identities (all grade A, commands run this session)
+## 1. Identities (command-verified: git commands run this session, exit 0)
+
+Evidence-grade scheme used for every CODE claim in this file and in
+`model-compatibility.md` / `optimization-plan.md` (restored by the corrective pass):
+**A** = covered by a test actually run during this mission (logs retained under
+`/home/user/evidence-logs/`); **B** = code path found, not runtime-tested — the grade
+static discovery alone earns; **C** = not found or unclear. Git/command facts above
+are labelled *command-verified* rather than "grade A" so the two axes never mix.
 
 | Item | Value |
 |---|---|
@@ -19,16 +26,19 @@
 - Push #1 (A0.7, after A6c): `git push fork nightly/rtx5070-optimization` → **exit 0**,
   non-force fast-forward `cd7cf7641..f5172436e`; `git ls-remote fork
   refs/heads/nightly/rtx5070-optimization` = `f5172436e445ac238a204a894df77cb19311f243`.
-- Push #2 delivers this handoff commit itself; its remote head is recorded in the
-  session's final message (also a non-force fast-forward; any failure would flip this
-  section's mode to PATCHES and inline the files instead).
+- Push #2 delivered the first version of this handoff: non-force fast-forward
+  `f5172436e..fef6384a9`, exit 0 (remote head confirmed by `ls-remote`).
+- Corrective-pass pushes (#3, and the push delivering this corrected handoff) are
+  also non-force fast-forwards; their exact remote head is recorded in the session's
+  final message (any failure would flip this section's mode to PATCHES and inline
+  the files instead).
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 
 ## 3. Final repository state
 
 - `git status --porcelain` at handoff time: **empty (clean tracked tree)** —
-  re-checked immediately before the final push (grade A).
+  re-checked immediately before each push (command-verified).
 - No `MERGE_HEAD`, no in-progress operations. Worktrees: main clone (branch),
   `wt-upstream` @ `ddeec9a1a`, `wt-base` @ `fa69ef20d` (both pristine: status empty,
   diff empty); the F5 trial worktree was removed.
@@ -70,44 +80,76 @@ against declared 2.5.3 — pip warning only, exit 0.
 **Baseline (pre-A2-rework code = tree `cd7cf7641`):**
 - Overnight full suite, exactly as written into the committed report
   `reports/nightly-rtx5070/tests-and-benchmarks.md` from its raw log at the time
-  (that log did not survive the sandbox instance): **78 failed, 3359 passed,
-  58 skipped, 5946 subtests, 586.71 s, exit 1**, command
+  (that log, and every other `/tmp` log from earlier in this session, was lost to a
+  sandbox `/tmp` reset — re-runs after the reset live under
+  `/home/user/evidence-logs/`): **78 failed, 3359 passed, 58 skipped, 5946 subtests,
+  586.71 s, exit 1**, command
   `pytest -q serve/tests tools --ignore=tools/quality_suite/test_score.py -p no:randomly`.
   The 78 bucketed as doctor 34 + documents 22 + parts 3 + check_file_lines 1
   (+ subtest instances); `audit.md` root-caused the first three as **environment**
   (no `uv`, `pypdf` missing, JuiceFS `[Errno 22]`, safetensors missing), and
   check_file_lines 1 is what A3-F3 fixed.
-- Collection measured this session on a temp worktree at `cd7cf7641`:
-  **3477 tests collected** (grade A; worktree removed afterwards).
+- Collection measured on a temp worktree at `cd7cf7641`: **3477 tests collected**
+  (command-verified; worktree removed afterwards).
 - A session-start confirmation run of the same suite (pre-A2) **hung** at 79% in a
   spawned-child deadlock (child pytest `futex_wait_queue`, 0 CPU, parent `do_wait`);
   the agent stopped it. Reported as a hung run, NOT as counts — the overnight
   numbers above are the baseline.
+- **Pre-existence proof for the4 residual failures (corrective pass):**
+  `tools/convert/test_parts.py` run in the SAME fork venv on a temp worktree at
+  `cd7cf7641` → **identical `4 failed, 17 passed`** (same four test IDs), exit 1 —
+  log `/home/user/evidence-logs/parts-baseline-cd7cf7641.log`; isolated re-run on
+  the current tree → same4, log `parts-after-current.log`. Valid same-environment
+  baseline comparison: the failures pre-date this mission.
 
-**After (this mission's changes, raw logs this session):**
+**After (this mission's changes; raw logs this session):**
 
 | Run | Result | Log |
 |---|---|---|
 | A2 contract + thinking budget | **46 passed, 85 subtests, exit 0** | in-session |
 | A2 collateral (context_overflow, responses, server, concurrency, dialects ×2, inkling2) | **238 passed, 2 skipped, 305 subtests, exit 0** | in-session |
-| F2 salty after fix | **18 passed, 57 subtests, exit 0** | `/tmp/f2-after.log` |
-| F3 check_file_lines test (with new scripts staged) | **15 passed, exit 0** | `/tmp/f3-recheck.log` |
-| F4 ps1-syntax battery (AST of both new scripts + verify-model smoke) | **21 passed, 0 failed, exit 0** | `/tmp/ps1-battery.log` |
-| A2 fixed-fork probe (2×54 subtests) | exit 0, floor 1/2047 → cap 2048, absent = 3840 = upstream | `/tmp/probe-fork-fixed.log` |
+| F2 salty after fix | **18 passed, 57 subtests, exit 0** | in-session (raw log was under `/tmp`, wiped) |
+| F3 check_file_lines test (with new scripts staged) | **15 passed, exit 0** | in-session (raw log was under `/tmp`, wiped) |
+| A2 fixed-fork probe (2×54 subtests) | exit 0, floor 1/2047 → cap 2048, absent = 3840 = upstream | in-session (raw log was under `/tmp`, wiped) |
 | F5 trial merge | exit 1 → 1 conflict (Windows.json),8/9 auto-merged; resolution proven; worktree removed | in-session |
-| `cmake --list-presets=all` | **exit 0** (Linux include parsed; Windows.json JSON-valid — schema check owner-side) | `/tmp/list-presets.log` |
-| Full suite **after** A2 (tree as pushed, raw `/tmp/after-full-pytest.log`) | **4 failed, 3418 passed, 58 skipped, 6021 subtests, 540.22 s, EXIT=1** — all 4 in `tools/convert/test_parts.py` (3 direct + 1 SUBFAILED `tail_empty`); reproduced standalone: `4 failed, 17 passed, 1.57 s`; that file is untouched by this mission (OSError on this filesystem = pre-existing/environment) | `/tmp/after-full-pytest.log`, `/tmp/parts-rerun.log` |
-| Collection: baseline `cd7cf7641` vs after `f5172436e` | **3477 → 3479 collected (+2 = A2's `test_max_tokens_contract.py`)** | temp worktree + `--collect-only`, both exit 0 |
+| `cmake --list-presets=all` | **exit 0** (Linux include parsed; Windows.json JSON-valid — schema check owner-side) | in-session |
+| Contract core (thinking + contract + salty + check_file_lines), after corrective pass | **79 passed, 142 subtests, exit 0** | `/home/user/evidence-logs/targeted-core.log` |
+| Convert targeted (checkpoint + qwen4moe checkpoint: PLE / NVFP4 / MTP) | **80 passed, 2 skipped, 22 subtests, exit 0** | `/home/user/evidence-logs/convert-targeted.log` |
+| P1-10 byte-400 test (both trees) | fork **2 passed** / upstream **2 passed**, cmp exit 0, 2760 B each | `byte400-fork-run.log`, `byte400-upstream-run.log`, `byte400-{fork,upstream}.txt` |
+| ps1-syntax battery after the P0 rewrite | **21 passed, 0 failed, exit 0** (AST parse OK) | `/home/user/evidence-logs/ps1-battery.log` |
+| P2-12 baseline reproduction at `cd7cf7641` (temp worktree, same venv) | **4 failed, 17 passed, 3 subtests** — same four `test_parts` IDs as current tree | `parts-baseline-cd7cf7641.log`; current tree: `parts-after-current.log` |
+| Full suite **after corrective pass** (`pytest -v serve tools --ignore=tools/quality_suite/test_score.py`) | **collected 3480; 4 failed, 3419 passed, 58 skipped, 6021 subtests, 592.36 s, EXIT=1** — all 4 in `tools/convert/test_parts.py` (3 direct + 1 SUBFAILED `tail_empty`), byte-400 test collected | `/home/user/evidence-logs/after-full-pytest-v.log` |
+| Collection: baseline `cd7cf7641` vs after (A2 → corrective) | **3477 → 3479 (+2 = `test_max_tokens_contract.py`) → 3480 (+1 = `test_a2_byte400_dump.py`)** | temp worktree + `--collect-only`, exit 0 |
 
-Baseline → after delta (raw): failed 78 → 4, passed 3359 → 3418, subtests
-5946 → 6021, skipped 58 → 58 (unchanged). The drop is explained, not claimed as
-a code win: (a) `pypdf` and the other declared pins were installed into the venvs
-at A0 (exit 0 each — the `audit.md` environment bucket), (b) A3-F3 fixed the
-check_file_lines failure, (c) the doctor/documents environmental buckets now pass.
-The residual 4 failures reproduce standalone in `tools/convert/test_parts.py`,
-which this mission never touched.
+Full-suite classification: **BASELINE-EQUIVALENT (exit 1, 4 pre-existing
+failures, proven)** — the four failures are byte-identical in name to a clean
+`cd7cf7641` checkout run in the same venv (P2-12, logs above), and none of the
+files this mission touched contain `tools/convert/test_parts.py`. The raw suite
+is therefore NOT green and is never reported as such.
 
-Skipped items: the2 `2 skipped` in the collateral run and the 58 `skipped`
+Hang history (recorded, not repeated): three full-suite invocations this
+session died before completing — (1) the original post-A2 run hung with a
+spawned same-argv child pytest in `futex_wait_queue` (0 CPU) and was killed;
+(2) the first corrective-pass rerun died mid-`serve/tests` with SIGTERM;
+(3) the second rerun hung at ~79% with the same child-pytest pattern and was
+killed. The completed numbers above come from the fourth invocation (`-v`,
+which names every test) and finished clean (EXIT line appended by the runner).
+No hanging test was found in the `-v` output's final state; if a future run
+reproduces the child deadlock, capture it with `-v` the same way.
+
+Baseline → after delta (raw): failed 78 → 4, passed 3359 → 3419, subtests
+5946 → 6021, skipped 58 → 58 (unchanged), collected 3477 → 3480. The drop is
+explained, not claimed as a code win: (a) `pypdf` and the other declared pins
+were installed into the venvs at A0 (exit 0 each — the `audit.md` environment
+bucket), (b) A3-F3 fixed the check_file_lines failure, (c) the
+doctor/documents environmental buckets now pass. The residual 4 failures
+reproduce standalone in `tools/convert/test_parts.py`, which this mission
+never touched (baseline-worktree proof above). Limitation: the overnight
+78-failure log itself did not survive (it lived under the wiped `/tmp`); only
+its summary numbers were recorded — the pre-existence proof for the current 4
+rests on the P2-12 clean-checkout run instead.
+
+Skipped items: the `2 skipped` in the convert-targeted run, the 58 `skipped`
 printed by both full-suite runs (identical count); nothing else was skipped or
 suppressed this mission. Forbidden suppressions: none used.
 
@@ -119,7 +161,7 @@ suppressed this mission. Forbidden suppressions: none used.
 | A2 | DONE (commit `412a77744`) | contract per spec points 1–7; tests green (§5) |
 | A3-F2 | DONE (verified this session) | no new commit needed — root fix already in `bc9d26c2d`; evidence below §8 |
 | A3-F3 | DONE (`ff524270a`) | before/after table in the commit body; no exclusion list — extension classification only |
-| A3-F4 | DONE (`6b5a4e7bc`) | **not executed** (no GPU/Windows in sandbox): static review + pwsh 7.4.6 parser OK + battery 21/21 |
+| A3-F4 | DONE (`6b5a4e7bc`), **reworked by the corrective pass** | still **not executed** on Windows/GPU (NOT RUN / OWNER VALIDATION REQUIRED): static review + pwsh 7.4.6 AST parse + battery. Corrective pass fixed the F4/R6 mismatch (standalone `basalt-bench` model, no server/PID), the idle gate (util+VRAM vs idle reference with owner tolerances, fail-closed) and `BENCH_OUT_ROOT` redirection |
 | A3-F5 | DONE | overlaps recomputed (9 files); trial merge in temp worktree; upstream available → not blocked |
 | A4 | DONE (`eee8358a2`) | defect proven (upstream `1d42575be` quote + fork file); `cmake --list-presets=all` exit 0; `presets/qwen4-5070.json` untouched |
 | A1 | DONE (`695a9289f`) | both reports, size-limited |
@@ -127,19 +169,30 @@ suppressed this mission. Forbidden suppressions: none used.
 | A6 | DONE (`91f217609` + row-3 fix in `0100271d4`) | hypotheses only; existing mechanisms dropped |
 | A6b | DONE (`0100271d4`) | R0–R11, scripts PRIMARY/FALLBACK, flag citations |
 | A6c | DONE (`f5172436e`) | empty tables incl. pre-registration + both medians + deferred markers |
-| A7 | DONE (this file) | + final message |
+| A7 | DONE (`fef6384a9`) | handoff (first version) |
+| A8 corrective | DONE (push #3, this handoff) | F4/R6 standalone-model fix (validation script rewrite), idle gate + tolerances, LOG_DIR redirection, X1/X10 + R7/R10 restoration, A5 grades restored, byte-400 evidence + test, P2-12 baseline proof, §5 honest numbers |
+| Corrective pass (P0–P2) | DONE (this version of the file) | F4/R6 execution model, idle gate, X1/R10/R7 restored, grades re-applied, byte-400 evidence, honest suite classification |
 
 ## 7. The 2048-floor divergence (deliberate, owner-visible)
 
-Fork behavior after `412a77744` (grade A — contract matrix + probe, both endpoints,
-stream and non-stream):
+Fork behavior after `412a77744` (grade **A**: the contract matrix is a test actually
+run this mission — `serve/tests/test_max_tokens_contract.py`, re-run in the corrective
+pass, exit 0, log `/home/user/evidence-logs/targeted-core.log`; both endpoints, stream
+and non-stream):
 
 - **absent / null / non-explicit** → full context (cap = room, e.g. 3840 at CTX 4096)
   = **upstream-identical**; the old `OUTPUT_FLOOR_ABSENT = 4096` is gone.
 - **explicit** `max_tokens`/`max_output_tokens` that is an `int`, not `bool`, in
   `(0, 2048)` → floored to `min(2048, available)` (Claude Desktop's `max_tokens: 1`
   ping gets a real2048-token budget instead of a1-token stall). ≥2048, ≤0, bool, other
-  types, overflow → unchanged (400s byte-identical to upstream).
+  types, overflow → unchanged. **400 responses vs upstream (corrective pass, P1-10):**
+  a byte-for-byte comparison of status + response BODY bytes over all 12 invalid-value
+  cases (5 anthropic, 7 responses) between this fork and upstream/main `ddeec9a1a`
+  → `cmp` **exit 0**, both dumps 2760 bytes
+  (`/home/user/evidence-logs/byte400-{fork,upstream}.txt`, method in
+  `serve/tests/test_a2_byte400_dump.py`, run logs alongside). Scope of the claim:
+  **status codes and body bytes only** — response HEADERS (e.g. `Date`) are not
+  compared and are not claimed identical.
 - **`[OWNER CONFIRM]`:** the owner's old local patch (`None → 4096`) is *outside the
   repo* and untouched; its removal from local setups is the owner's call.
 
@@ -165,17 +218,25 @@ benchmarked or modified here — separate future project.
 
 ## 10. A5 mechanisms → runbook experiments
 
-All four mechanisms **EXISTS (A)**: prefill batch ≠ `--prefill` flag
-(`cache_fill.cpp:184-238`, `kv_batch.hpp` vs `flags.toml:278`), expert placement ≠
+All four mechanisms **EXISTS, grade B** (code paths found by reading, NOT
+runtime-tested this mission — static discovery earns B): prefill batch ≠ `--prefill`
+flag (`cache_fill.cpp:184-238`, `kv_batch.hpp` vs `flags.toml:278`), expert placement ≠
 resident budget (`model_file.hpp:129` + `expert_layout.cpp` vs `flags.toml:395` +
 `device.hpp:49,72`), CUDA graph capture (`graph.hpp:45,80-81`, `window_sync.hpp:39-41`),
 async expert prefetch (`expert_source.hpp:177,585`, `pool.hpp:223-236`).
 
-**X7–X9 all made the runbook** (each has both A5 mechanism and parser confirmation):
+**X7–X9 all made the runbook** (mechanism grade B + parser line each):
 X7 `--prefill auto:N` (`flags.toml:278-280`), X8 `--prefill-cpu-share` (`:371-372`),
-X9 `--pool-workers`/`--pool-affinity p-cores` (`:382`, `:384`). Experiments X1–X6 are
-in the runbook's index as planned R7/R8/R10 procedures; X5 (ncu) is owner-side only
-(external tool, UNVERIFIED by agent).
+X9 `--pool-workers`/`--pool-affinity p-cores` (`:382`, `:384`).
+
+**X1 restored to its original definition** (corrective pass): Stage 1 =
+`--ple-io direct|ram` × `--prefill auto|8192` × context 16K/64K (8 cells × 3 repeats);
+Stage 2 = prefill 4096/6144/16384 for the winning PLE mode; Stage 3 = top two
+configs, 5 measured repeats, ABBA interleaving; pre-registered winner rule
+(64K prefill throughput primary, 16K guardrail, spread gate, `needs more data`
+fallback) in runbook R8. The **resident-experts experiment is separate (X10)** and
+never substitutes for X1. X5 (ncu) is owner-side only (external tool, UNVERIFIED by
+agent).
 
 ## 11. `[OWNER CONFIRM]` items and risks (complete list)
 
@@ -200,8 +261,14 @@ Risks:
   deliberate future owner decision.
 - Nine files now overlap fork∩ upstream (`upstream-delta.md` §2) — future merges must
   re-check each.
-- Sandbox has **no GPU/Windows**: F4 scripts, the runbook and all benchmarks are
-  validated statically only (pwsh parser, battery, JSON, cmake list-presets).
+- Sandbox has **no GPU/Windows**: the F4 scripts, the runbook and all benchmarks are
+  validated statically only (pwsh parser, battery, JSON, cmake list-presets) —
+  Windows/GPU execution remains **NOT RUN / OWNER VALIDATION REQUIRED**.
+- The F4 benchmark path was reworked in the corrective pass: standalone
+  `basalt-bench` model (no server/PID), idle gate with owner tolerances,
+  `BENCH_OUT_ROOT` redirect. Its behavior on the owner's PC is still NOT RUN.
+- A sandbox `/tmp` reset destroyed the earlier raw logs; retained evidence now lives
+  under `/home/user/evidence-logs/` (paths cited above).
 - `nvidia-smi`/`ncu`/`vswhere` behavior is UNVERIFIED by agent; scripts resolve fields
   at runtime and print `UNAVAILABLE` rather than guessing.
 - The session-start baseline confirmation run hung (spawn deadlock) and was stopped;
@@ -221,16 +288,22 @@ merge into `qwen4-5070`. Review via PR #1. Do not push upstream.
 
 ## 13. Owner verification checklist (explicit)
 
-1. `git log --oneline cd7cf7641..` shows exactly the commits in §3; `git status` clean.
-2. Run the full test suite on the owner's PC: expect the §5 "after" counts
-   (contract46, collateral238+2skip, salty18, check_file_lines15, ps1 battery21).
+1. `git log --oneline cd7cf7641..` shows the commits in §3 plus the corrective-pass
+   commits; `git status` clean.
+2. Run the full test suite on the owner's PC and compare with §5's retained
+   "after" run — expect the same profile: only `tools/convert/test_parts.py`
+   failing (proven pre-existing), everything else green; targeted runs:
+   contract+thinking+salty+check_file_lines = 79 passed/142 subtests, convert
+   targeted = 80 passed/22 subtests, byte-400 dump test = 1 passed.
 3. `cmake --list-presets=all` on **Windows** (schema-validates `Windows.json` after A4).
 4. Build via runbook R2 (`cmake --workflow --preset qwen4-5070`).
 5. Pack verify R3 (size/SHA vs card).
 6. A2 live check on GPU: explicit `max_tokens:1`/`2047` → cap 2048 end_turn; absent →
-   full context; `0`/`-1`/bool/`"abc"` → 400 unchanged (contract test file repeats this).
+   full context; `0`/`-1`/bool/`"abc"` → 400 with the SAME status+body bytes as
+   upstream (contract test + byte-400 dump; headers not part of the claim).
 7. Confirm or reject the `[OWNER CONFIRM]` list in §11 (esp. #1 and #2).
-8. Execute runbook R0–R11 (R10 minimal path if time-boxed) and fill
-   `owner-results-template.md`.
+8. Execute runbook R0–R11 — R10 restored sequence: R0b → R2 → R3 → R4 → R5 → R6 →
+   X1 Stage 1 → X4 (R6 is the idle-gated standalone benchmark; the owner stops 8085
+   manually after R0b) — and fill `owner-results-template.md`.
 9. Decide the upstream-merge future (F5 evidence in `upstream-delta.md` §3).
 10. LoRA stays untouched (§9).

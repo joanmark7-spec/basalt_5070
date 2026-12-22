@@ -1,0 +1,29 @@
+{
+  // Qwen4-5070 Runtime — стартовый профиль для RTX 5070 12 GB + i5-14600KF + 32 GB RAM.
+  // ЕДИНСТВЕННАЯ целевая модель: Swift-Qwen4-35B-A3B-NVFP4.basalt (путь относительно КАТАЛОГА этого файла,
+  // как требует serve/config.py config_dir()). Никаких STQ/Unbound/ASI/альтернатив — только Swift.
+  // Это НЕ финальный релизный профиль: значения подлежат замене по результатам замеров (GPU_BENCHMARKS.md).
+  // Формат: v2-конфиг (version/server/engine/models) — читается и `basalt serve --config`, и `basalt-bench --config`.
+  // Заметки вида // здесь допустимы: serve/util/config_json.py вырезает // -комментарии перед json.loads.
+  // Секция "_flags" из прежней версии удалена: read_config() отвергает незнакомые верхние ключи
+  // (serve/config.py:216 "unexpected key"); engine-флаги теперь лежат в записи модели, где их
+  // принимает load_config_file() (engine_words).
+  "version": 2,
+  "models": [
+    {
+      "model": "../models/Swift-Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4-5070",
+      "gpu": "0",
+      "max-running": 1,
+      "vision": "off",
+      "kv": "int8",
+      "max-context": 131072,
+      "drafter": "dflash2",
+      "spec": 8,
+      "ple-io": "direct"
+    }
+  ],
+  "server": {
+    "port": 8080
+  }
+}

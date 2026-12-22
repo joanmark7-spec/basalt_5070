@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import sys
 import unittest
 import urllib.error
@@ -16,6 +17,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.prompt import CTX_SLACK  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 from serve.tests.test_server import CTX, ANSWER, ROOT  # noqa: E402
 
@@ -615,3 +617,70 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(code, 400)
                 self.assertIn("reasoning_budget_tokens", b["error"]["message"])
         self.assertEqual(self.engine.prompts, [])
+
+    # --- the owner's minimum output floor (contract): on the Anthropic and Responses layers a cap below 2048
+    # --- with 0 < n < 2048 is raised to min(2048, available), so max_tokens: 1 with reasoning on can
+    # --- never end "max tokens reached while thinking"; an ABSENT cap keeps upstream's behavior (the full
+    # --- available context, characterized at ddeec9a1a) - see the [OWNER CONFIRM] test below. Chat
+    # --- Completions is deliberately not floored (the tests above pin its small-max_tokens behavior).
+
+    HINT = "max tokens reached while thinking"
+
+    def test_anthropic_max_tokens_one_still_finishes_the_thinking(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code, b = self.post("/v1/messages", {"model": "basalt", "max_tokens": 1, "stream": stream,
+                                                         "thinking": {"type": "enabled", "budget_tokens": 30},
+                                                         "messages": [{"role": "user", "content": "2+2?"}]})
+                self.assertEqual(code, 200, b)
+                self.assertNotIn(self.HINT, out.getvalue(), out.getvalue())
+                if stream:
+                    evs = [json.loads(line[6:]) for line in b.splitlines() if line.startswith("data: ")]
+                    self.assertEqual(evs[-2]["delta"]["stop_reason"], "end_turn")
+                    text = "".join(e["delta"].get("text", "") for e in evs
+                                   if e["type"] == "content_block_delta" and e["delta"]["type"] == "text_delta")
+                else:
+                    self.assertEqual(b["stop_reason"], "end_turn")
+                    text = "".join(x.get("text", "") for x in b["content"] if x["type"] == "text")
+                self.assertEqual(text, ThinkingEngine.ANSWER)
+                self.assertGreaterEqual(max(self.engine.caps), 1000, self.engine.caps)   # never the client's 1
+
+    def test_anthropic_absent_max_tokens_uses_the_full_context(self):
+        """[OWNER CONFIRM] Absent max_tokens / max_output_tokens: upstream at ddeec9a1a (characterized
+        with serve/tests/test_a2_characterize.py run inside the upstream worktree) accepts the absence
+        and caps at the FULL available context - no 4096 anywhere on the absent path. This pins that
+        characterized behavior; the old fork absent -> min(room, 4096) branch is removed."""
+        self.engine.max_context = 8192                       # room well above 4096, so a 4096 cap would show
+        for path, body in (("/v1/messages", {"model": "basalt",
+                                             "messages": [{"role": "user", "content": "2+2?"}]}),
+                           ("/v1/responses", {"model": "basalt", "input": "2+2?"})):
+            with self.subTest(path=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code, b = self.post(path, body)
+                self.assertEqual(code, 200, b)
+                m = re.search(r"output cap (\d+)", out.getvalue())
+                self.assertIsNotNone(m, out.getvalue())
+                cap = int(m.group(1))
+                room = self.engine.max_context - CTX_SLACK - len(self.engine.prompts[0])
+                self.assertEqual(cap, room, (cap, room))     # the whole context, exactly as upstream
+                self.assertGreater(cap, 4096)                # and never the removed 4096 cap
+
+    def test_responses_max_output_tokens_one_still_finishes(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code, b = self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "stream": stream,
+                                                          "max_output_tokens": 1, "reasoning_budget_tokens": 30})
+                self.assertEqual(code, 200, b)
+                self.assertNotIn(self.HINT, out.getvalue(), out.getvalue())
+                if stream:
+                    evs = [json.loads(line[6:]) for line in b.splitlines() if line.startswith("data: ")]
+                    self.assertEqual(evs[-1]["type"], "response.completed", evs[-1]["type"])
+                else:
+                    self.assertEqual(b["status"], "completed", b)
+                    self.assertIsNone(b["incomplete_details"])
+                self.assertGreaterEqual(max(self.engine.caps), 1000, self.engine.caps)   # never the client's 1

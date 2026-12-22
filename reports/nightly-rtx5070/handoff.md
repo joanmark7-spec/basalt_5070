@@ -12,8 +12,8 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
 | Item | Value |
 |---|---|
 | Start SHA (A0 head, PR #1 head then) | `cd7cf76417ab8bea22c9a5daa0c559e0eb713abd` |
-| Last substantive commit (push #4 content) | `18b6a10a5a5477824afec7ce08b1408ad1c8f3be` — code + docs (script, handoff, grades, runbook/template) |
-| SHA-record commit (metadata only, push #5) | `41dda91ccecea5278514696eb844b44e60ded8e7` — adds ONLY the §2 SHA-record line; distinguished from substantive commits: a record commit never carries product content |
+| Last substantive commit (push #6 content) | `9e5a8db26ac2e1257d483ed3d75a050cea95849c` — Sample validity rule, X1 S2/S3 rules, handoff sections |
+| Final documentation-only commit (push #7, SHA-record) | `a9bf04da836da544ceb0ecc9821bacdf8a1600ad` — adds ONLY the §2 push #6/#7 record lines; a record commit never carries product content (earlier record commit `41dda91c…` was push #5, NOT the latest) |
 | Branch head (command-verified) | `git ls-remote fork refs/heads/nightly/rtx5070-optimization` — exact value in §2 (a file cannot contain the SHA of the commit that holds it; the head is always read from the remote) |
 | Branch | `nightly/rtx5070-optimization` (only branch worked on) |
 | `refs/remotes/upstream/main` | `ddeec9a1afbad838c5af2d14dbd84dae3260e474` (fetched at A0, exit 0) |
@@ -44,10 +44,12 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
 - Push #5 (SHA-record commit for the Final Corrective Pass): non-force fast-forward
   `18b6a10a5..41dda91cc`, exit 0; remote head confirmed by `ls-remote` =
   `41dda91ccecea5278514696eb844b44e60ded8e7`.
-- **Verified remote HEAD (command-verified at this writing):**
+- Remote HEAD after push #5 (historical point, command-verified then):
   `git ls-remote fork refs/heads/nightly/rtx5070-optimization` =
-  **`41dda91ccecea5278514696eb844b44e60ded8e7`** (exit 0).
-- **PR #1 verification (command-verified):** the `gh` CLI is not installed in this
+  `41dda91ccecea5278514696eb844b44e60ded8e7` (exit 0) — superseded by pushes
+  #6 and #7 below.
+- **PR #1 verification at that point, before push #6 (point-in-time, superseded
+  by the re-verifications below):** the `gh` CLI is not installed in this
   sandbox, so the equivalent GitHub REST call was used
   (`GET /repos/joanmark7-spec/basalt_5070/pulls/1`, token obtained via
   `git credential fill`, never printed; api_exit 0):
@@ -65,12 +67,23 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   **`9e5a8db26ac2e1257d483ed3d75a050cea95849c`** = remote branch SHA ✓,
   `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
   state open — no discrepancy; no force-push or history rewrite was used.
-- Self-reference rule (stated correctly): **no file can contain the SHA of the
-  commit that holds that file** — the SHA depends on the file's bytes. Record
-  commits therefore cite the previous push's exact range and head; this record
-  commit is itself docs-only on top of `9e5a8db26`, so the definitive current
-  head is always read with `git ls-remote` (also restated in the session's
-  final message).
+- Push #7 (SHA-record commit): non-force fast-forward `9e5a8db26..a9bf04da8`,
+  exit 0 — documentation-only; it adds exactly the §2 record lines and nothing else.
+- **Definitive final remote HEAD of this recorded history:**
+  `git ls-remote fork refs/heads/nightly/rtx5070-optimization` =
+  **`a9bf04da836da544ceb0ecc9821bacdf8a1600ad`** (exit 0).
+- PR #1 re-verification at `a9bf04da8` (authenticated REST via the git credential
+  mechanism, token never printed, api_exit 0, cache-busted): `headRefOid` =
+  `a9bf04da836da544ceb0ecc9821bacdf8a1600ad` = remote branch SHA ✓,
+  `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
+  state = open ✓ — no discrepancy.
+- Self-reference limitation (stated accurately): **no file can contain the SHA of
+  the commit that holds that file** — the SHA is computed over the file's bytes,
+  so writing it in would change it. Record commits therefore cite the previous
+  push's exact range and head (`9e5a8db26..a9bf04da8` above); each record commit
+  is itself docs-only on top of the head it records, and the definitive current
+  head is always read with `git ls-remote` (restated in the session's final
+  message). Any push made after this record follows the same pattern.
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 

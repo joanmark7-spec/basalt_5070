@@ -55,11 +55,22 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   `baseRefName` = `qwen4-5070`, `headRefName` = `nightly/rtx5070-optimization`,
   state = open. Checks: remote branch SHA **equals** PR `headRefOid` ✓; PR base =
   `qwen4-5070` ✓; PR head = `nightly/rtx5070-optimization` ✓ — no discrepancy.
+- Push #6 (Final Documentation & Validation Fix Pass, findings 1-4): non-force
+  fast-forward `41dda91cc..9e5a8db26`, exit 0 (3 commits: script validity rule,
+  X1 S2/S3 rules, handoff sections); **verified remote HEAD after this pass's
+  content push = `9e5a8db26ac2e1257d483ed3d75a050cea95849c`** (`ls-remote`, exit 0).
+- PR re-verification after push #6: first API read returned the previous
+  `41dda91cc` — an edge-cache lag, investigated with a cache-busting re-query
+  (api_exit 0, `updated_at` 2026-12-22T14:44:40Z): `headRefOid` =
+  **`9e5a8db26ac2e1257d483ed3d75a050cea95849c`** = remote branch SHA ✓,
+  `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
+  state open — no discrepancy; no force-push or history rewrite was used.
 - Self-reference rule (stated correctly): **no file can contain the SHA of the
   commit that holds that file** — the SHA depends on the file's bytes. Record
-  commits therefore cite the previous push's exact range and head, and the
-  definitive current head is always read with `git ls-remote` (also restated in
-  the session's final message).
+  commits therefore cite the previous push's exact range and head; this record
+  commit is itself docs-only on top of `9e5a8db26`, so the definitive current
+  head is always read with `git ls-remote` (also restated in the session's
+  final message).
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 

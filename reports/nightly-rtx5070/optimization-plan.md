@@ -29,7 +29,7 @@ that tests it; none is implemented here.
 |---|---|---|---|---|
 | 1 | **P0** Expert residency on 12 GB dominates: more resident experts (or NVFP4-vs-INT8 KV) raises tok/s at long context | `--resident-experts`, `--kv int8|nvfp4` (BASELINE B3) | runbook X1 stages | A5-confirmed mechanism exists but measurement shows no residency pressure |
 | 2 | **P0** PLE IO mode is the second lever: `direct` (NVMe) vs `ram` trades10.7 GiB RAM for read latency | `--ple-io direct|ram` (BASELINE B5) | runbook X4 | NVMe measured fast enough that RAM buys <1% |
-| 3 | **P0** IQ4_NL PLE quant (`--ple-q iq4_nl`) vs Q8_0: memory saved vs quality | `--ple-q` (precision doc line 41) | owner A/B after baseline (roadmap §4) | KLD/top-1 regression beyond the doc's published numbers |
+| 3 | **P0** IQ4_NL PLE quant vs Q8_0: memory saved vs quality — **PACK-TIME only**: `--ple-q` lives in `tools/convert/convert.py:656` (convert), it is NOT an engine flag | pack rebuild (quant-change territory: owner project after baseline, never this runbook) | owner A/B after baseline (roadmap §4) | KLD/top-1 regression beyond the doc's published numbers |
 | 4 | **P1** NVFP4 tensor-core path efficiency (profile first) | kernels (needs ncu profile) | runbook X5 (profile gate) | profile shows <10% time in NVFP4 GEMMs |
 | 5 | **P2** Qwen4 core kernels (GDN/QSA/HC/KV) share | kernels (needs ncu profile) | runbook X5 | profile shows no dominant kernel |
 | 6 | **P3** Drafter choice: off / MTP / DFlash2 / DMTP (accept rate vs overhead) | `--spec0`, `--drafter mtp|dflash2` (B1/B2/B4) | runbook X1 stage comparisons | accept-rate gain < overhead on measured data |
@@ -52,6 +52,9 @@ session are disqualifying regardless of speed.
   direct PLE reads asynchronously with layer 0" — improves mechanism §2.2's overlap;
   other delta highlights in `upstream-delta.md` §1. Porting = a deliberate future
   merge decision, one commit each, after the baseline exists.
+- **Any pack rebuild / quant change** (e.g. `--ple-q q8_0` re-converts, `convert.py:656`):
+  quant/tokenizer/format changes are out of scope by standing rule — the engine simply
+  reads whatever the pack contains.
 - **Preset deltas proposed in `SM120_OPTIMIZATION_ROADMAP.md` §6** ("НЕ применены,
   ждут approval"): stay unapplied until the owner approves; `presets/qwen4-5070.json`
   is never changed by this mission.

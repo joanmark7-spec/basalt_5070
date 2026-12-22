@@ -38,7 +38,7 @@ that tests it; none is implemented here.
 | 5 | **P2** Qwen4 core kernels (GDN/QSA/HC/KV) share | kernels (needs ncu profile) | runbook X5 | profile shows no dominant kernel |
 | 6 | **P3** Drafter choice: off / MTP / DFlash2 / DMTP (accept rate vs overhead) | `--spec0`, `--drafter mtp|dflash2` (B1/B2/B4) | runbook X1 stage comparisons | accept-rate gain < overhead on measured data |
 | 7 | **P4** Runtime overhead: graph/alloc/sampling/CPU-loop share | existing graph machinery (§1) | runbook X5 | profile shows overhead <5% |
-| 8 | **P0-adjacent** CPU pool sizing on 6P+8E: `--pool-workers`, `--pool-affinity pcores` | BASELINE B6/B7 | runbook X1 tuning stage | auto setting already at measured optimum |
+| 8 | **P0-adjacent** CPU pool sizing on 6P+8E: `--pool-workers`, `--pool-affinity p-cores` (parser spelling `flags.toml:384`; BASELINE's `pcores` is stale) | BASELINE B6/B7 | runbook X9 | auto setting already at measured optimum |
 | 9 | Prefill chunking for NVFP4 blobs: `--prefill auto:N` (auto picks 32768 for >1.5 MiB expert blobs) | `flags.toml:278-280` (flag existence = B, parser line found; benefit = C) | runbook X1 S1/S2 (and X7 ladder) | auto already optimal at the measured cells |
 | 10 | `--prefill-cpu-share` (default 0.6) on the 14600KF | `flags.toml:371-372` (B: flag exists; benefit = C) | runbook X4 (shares the PLE run) | CPU share movement changes <2% |
 

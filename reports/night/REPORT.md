@@ -6,7 +6,7 @@
 
 - Upstream: `jesdga95/basalt`, `main` = `ddeec9a1afbad838c5af2d14dbd84dae3260e474`.
 - `night/upstream-port`: порт от указанной базы; коммит `9d357581b3b5f7444983aaea7948099bfa2c806b`.
-- `night/cpu-nvfp4`: создана от `night/upstream-port`; HEAD `225633a4db39a01e7909d8129bc1aed69acfa246`, отправлен в fork. Дополнительных изменений ядра на ней нет.
+- `night/cpu-nvfp4`: создана от `night/upstream-port`; code commit `225633a4db39a01e7909d8129bc1aed69acfa246` (без изменений ядра), отправлен в fork. Поверх него опубликован только коммит отчёта `6a7956c5d62e47dc88f158e22248bdec43967ab5`.
 - Порядок истории опубликованных коммитов сохранён; force-push/rebase не применялись.
 
 ## 1. Порт ограничителя и пресет — выполнено

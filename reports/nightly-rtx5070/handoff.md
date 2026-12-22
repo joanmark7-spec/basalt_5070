@@ -28,10 +28,17 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   refs/heads/nightly/rtx5070-optimization` = `f5172436e445ac238a204a894df77cb19311f243`.
 - Push #2 delivered the first version of this handoff: non-force fast-forward
   `f5172436e..fef6384a9`, exit 0 (remote head confirmed by `ls-remote`).
-- Corrective-pass pushes (#3, and the push delivering this corrected handoff) are
-  also non-force fast-forwards; their exact remote head is recorded in the session's
-  final message (any failure would flip this section's mode to PATCHES and inline
-  the files instead).
+- Push #3 (first corrective pass): non-force fast-forward `fef6384a9..04e9116e7`,
+  exit 0; remote head confirmed by `ls-remote` = `04e9116e7bb67bb1a9b80520020fe70de78ee9df`.
+- Push #4 (Final Corrective Pass, audit findings 1-6): non-force fast-forward
+  `04e9116e7..18b6a10a5`, exit 0; **final content HEAD of this pass =
+  `18b6a10a5a5477824afec7ce08b1408ad1c8f3be`** (4 commits: script, handoff,
+  grades+plan, runbook+template). This SHA-record line is committed immediately
+  after it as the pass's final metadata commit, so `git ls-remote fork
+  refs/heads/nightly/rtx5070-optimization` shows exactly one docs-only commit on
+  top of `18b6a10a5` — its SHA is reported in the session's final message (a file
+  cannot contain the SHA of the commit that holds it). Any failure would flip this
+  section's mode to PATCHES and inline the files instead.
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 

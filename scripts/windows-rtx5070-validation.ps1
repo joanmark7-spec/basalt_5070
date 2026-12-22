@@ -46,9 +46,13 @@ Output rules (never overwrite anything):
   - -OutFile must resolve INSIDE -LogDir; the script REFUSES (exit 2) any path
     outside it, any existing file, and creates CSV/summary/log files exclusively
     (CreateNew semantics) - existing logs are never overwritten.
-  - -Sample exits 0 only when the MANDATORY telemetry (utilization.gpu and
-    memory.used) produced at least one numeric sample each; otherwise it exits 4.
-    A missing/empty ComputeApps column alone (normal under WDDM) never fails it.
+  - -Sample validity rule (fixed policy, deliberately NOT a parameter to keep
+    the interface small): a collected sample counts as valid only when BOTH
+    utilization.gpu AND memory.used parse as numbers. The run is accepted only
+    when valid-both samples >= 90% of the EXPECTED sample count
+    (expected = ceil(-SampleSeconds / -IntervalSeconds)) AND valid-both >= 3;
+    otherwise -Sample exits 4 (fail closed). A missing/empty ComputeApps column
+    alone (normal under WDDM) never fails it.
 #>
 [CmdletBinding()]
 param(
@@ -498,22 +502,28 @@ if ($Mode -eq "Sample") {
     Write-Host "summary written: $summaryPath"
     Write-Host "NOTE: an empty/UNAVAILABLE ComputeApps column is NEVER read as an idle GPU."
 
-    # Mandatory telemetry check: Sample fails closed if utilization.gpu or
-    # memory.used never produced a numeric sample. Missing ComputeApps alone
-    # (normal under WDDM - the list is informational) is NOT a failure.
-    $utilCount = 0; $vramCount = 0
+    # Sample validity (fixed policy): a sample is valid only when BOTH
+    # utilization.gpu and memory.used parse as numbers. Accept only when
+    # valid-both >= 90% of the EXPECTED samples AND valid-both >= 3; else exit 4.
+    # Missing ComputeApps alone (normal under WDDM - informational) never fails.
+    $expected = [int][math]::Ceiling($SampleSeconds / $IntervalSeconds)
+    $validBoth = 0; $utilCount = 0; $vramCount = 0
     foreach ($r in $rows) {
-        $d = 0.0
-        if ([double]::TryParse($r[1], [ref]$d)) { $utilCount++ }
-        $d = 0.0
-        if ([double]::TryParse($r[2], [ref]$d)) { $vramCount++ }
+        $du = 0.0; $dv = 0.0
+        $uOk = [double]::TryParse($r[1], [ref]$du)
+        $vOk = [double]::TryParse($r[2], [ref]$dv)
+        if ($uOk) { $utilCount++ }
+        if ($vOk) { $vramCount++ }
+        if ($uOk -and $vOk) { $validBoth++ }
     }
-    if ($utilCount -eq 0 -or $vramCount -eq 0) {
-        Write-Host ("SAMPLE RESULT: FAIL - mandatory telemetry unavailable (utilization.gpu numeric samples={0}, memory.used numeric samples={1}) -> exit 4." -f $utilCount, $vramCount)
+    $minRequired = [math]::Max(3, [int][math]::Ceiling(0.9 * $expected))
+    if ($validBoth -lt $minRequired) {
+        Write-Host ("SAMPLE RESULT: FAIL - validity threshold not met: valid-both samples={0}; collected={1}; expected={2}; required>= {3} (90% of expected, minimum 3) -> exit 4." -f $validBoth, $n, $expected, $minRequired)
+        Write-Host ("  per-field numeric: utilization.gpu={0}, memory.used={1}." -f $utilCount, $vramCount)
         Write-Host "ComputeApps alone being empty/UNAVAILABLE does NOT fail this check (WDDM)."
         exit 4
     }
-    Write-Host ("SAMPLE RESULT: OK ({0} samples; utilization.gpu numeric={1}, memory.used numeric={2})." -f $n, $utilCount, $vramCount)
+    Write-Host ("SAMPLE RESULT: OK (valid-both={0} of collected={1}, expected={2}, required>={3}; util numeric={4}, vram numeric={5})." -f $validBoth, $n, $expected, $minRequired, $utilCount, $vramCount)
     exit 0
 }
 

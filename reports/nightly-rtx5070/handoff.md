@@ -222,6 +222,7 @@ against declared 2.5.3 — pip warning only, exit 0.
 | P2-12 baseline reproduction at `cd7cf7641` (temp worktree, same venv) | **4 failed, 17 passed, 3 subtests** — same four `test_parts` IDs as current tree | `parts-baseline-cd7cf7641.log`; current tree: `parts-after-current.log` |
 | Full suite **after corrective pass** (`pytest -v serve tools --ignore=tools/quality_suite/test_score.py`) | **collected 3480; 4 failed, 3419 passed, 58 skipped, 6021 subtests, 592.36 s, EXIT=1** — all 4 in `tools/convert/test_parts.py` (3 direct + 1 SUBFAILED `tail_empty`), byte-400 test collected | `/home/user/evidence-logs/after-full-pytest-v.log` |
 | Collection: baseline `cd7cf7641` vs after (A2 → corrective) | **3477 → 3479 (+2 = `test_max_tokens_contract.py`) → 3480 (+1 = `test_a2_byte400_dump.py`)** | temp worktree + `--collect-only`, exit 0 |
+| B1–B7 warm-up/measured alignment pass (static only, no GPU): `git diff --check` exit 0; structural greps — the 10 `call :run` sites unchanged in order/args, two-phase `:run` present, `logs\warmup\` and `logs\measured\` labels in script and test; `scripts/tests/test-bench-bat.bat` updated (10 → 20 invocations + warm-up/measured/order assertions) | static checks exit 0; **bat test suite delivered NOT RUN here** (no `cmd.exe` in this sandbox — run on the Windows bench per its header) | `git diff` review; no benchmark executed |
 
 Full-suite classification: **BASELINE-EQUIVALENT (exit 1, 4 pre-existing
 failures, proven)** — the four failures are byte-identical in name to a clean
@@ -274,6 +275,7 @@ suppressed this mission. Forbidden suppressions: none used.
 | A7 | DONE (`fef6384a9`) | handoff (first version) |
 | A8 corrective | DONE (push #3, this handoff) | F4/R6 standalone-model fix (validation script rewrite), idle gate + tolerances, LOG_DIR redirection, X1/X10 + R7/R10 restoration, A5 grades restored, byte-400 evidence + test, P2-12 baseline proof, §5 honest numbers |
 | Corrective pass (P0–P2) | DONE (this version of the file) | F4/R6 execution model, idle gate, X1/R10/R7 restored, grades re-applied, byte-400 evidence, honest suite classification |
+| B1–B7 warm-up/measured alignment | DONE (static; **not run on GPU**) | `scripts\bench-5070.bat` executes each configuration exactly twice per `BASELINE.md` §2: warm-up (excluded from reported measurements, `logs\warmup\<TAG>\`) then measured (retained, `logs\measured\<TAG>\`); console + `bench-raw.log` sections labelled `[WARMUP 1/2]`/`[MEASURED 2/2]`; `test-bench-bat.bat` expectations 10 → 20 invocations + order/label assertions; runbook R6 documents the two-run procedure; configs/order/args, `BASELINE.md` and the bench implementation untouched |
 
 ## 7. The 2048-floor divergence (deliberate, owner-visible)
 

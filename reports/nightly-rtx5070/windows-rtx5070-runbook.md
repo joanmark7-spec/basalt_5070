@@ -111,6 +111,18 @@ path — no test port, no server PID. One inference process at a time: the owner
 **8085 server is stopped manually by the owner after R0b and before this step** —
 this runbook and its scripts never stop anything.
 
+**Two-run procedure (BASELINE.md §2: «каждый прогон — 2 раза, брать второй»):** the
+bat executes every B configuration **exactly twice** — execution 1 is a **warm-up**
+(caches/profile only, **never** a reported measurement), execution 2 is the
+**measured** run (the number recorded in the results template). The executions get
+separate labelled trees under `OUTDIR`: `logs\warmup\<TAG>\` (excluded from reported
+measurements) and `logs\measured\<TAG>\` (the retained, identifiable measurement);
+`bench-raw.log` sections are tagged `[WARMUP 1/2 - not a measurement]` /
+`[MEASURED 2/2 - reported result]`. **Report only from the `measured` tree.**
+`basalt-bench` itself writes its per-run files into the `--logs` directory it is
+given (`engine.log` / `engine-N.log`, `draft.log`, …) and prints its report to
+stdout, which the bat captures in `bench-raw.log`.
+
 1. **Sequence:** R0b is recorded while 8085 is still up; only then does the owner
    stop it in its own window.
 2. Owner picks the two tolerances (both explicit, owner-configured, `[OWNER CONFIRM]`):

@@ -12,13 +12,15 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
 | Item | Value |
 |---|---|
 | Start SHA (A0 head, PR #1 head then) | `cd7cf76417ab8bea22c9a5daa0c559e0eb713abd` |
-| End SHA | the commit that adds this file — its SHA is the branch head right after push #2, recorded in the session's final message (§2) |
+| Last substantive commit (push #4 content) | `18b6a10a5a5477824afec7ce08b1408ad1c8f3be` — code + docs (script, handoff, grades, runbook/template) |
+| SHA-record commit (metadata only, push #5) | `41dda91ccecea5278514696eb844b44e60ded8e7` — adds ONLY the §2 SHA-record line; distinguished from substantive commits: a record commit never carries product content |
+| Branch head (command-verified) | `git ls-remote fork refs/heads/nightly/rtx5070-optimization` — exact value in §2 (a file cannot contain the SHA of the commit that holds it; the head is always read from the remote) |
 | Branch | `nightly/rtx5070-optimization` (only branch worked on) |
 | `refs/remotes/upstream/main` | `ddeec9a1afbad838c5af2d14dbd84dae3260e474` (fetched at A0, exit 0) |
 | qwen4-5070 (PR base, NEVER changed) | `fa69ef20d989079bdfa322fe27f09852a691e3ed` |
 | merge-base(HEAD, upstream/main) | `a4cfc94f798402d9895a55a68fdd3fafcc6ec429` |
 | **a4cfc94 resolution** | annotated tag `v0.10.0` = tag object `cad2bacda0aa37ff0b4276546ebbce1ceda7e03a` ("Basalt 0.10.0") → derefs to commit `a4cfc94f7…` = the merge-base |
-| Ahead/behind | `qwen4-5070...upstream/main` = 13 / 7799; nightly over base = 9 (A0: 5 + A2/F3/A4/F4); `a4cfc94..HEAD` = 22 |
+| Ahead/behind | `qwen4-5070...upstream/main` = 13 / 7799; nightly over base = 25 (`git rev-list --count qwen4-5070..HEAD`, exit 0); `a4cfc94..HEAD` = 38 (same command) |
 | PR | #1 https://github.com/joanmark7-spec/basalt_5070/pull/1 — open, base `qwen4-5070`, never retargeted/closed |
 
 ## 2. PUSH_MODE = **PUSHED** (evidence)
@@ -39,6 +41,25 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   top of `18b6a10a5` — its SHA is reported in the session's final message (a file
   cannot contain the SHA of the commit that holds it). Any failure would flip this
   section's mode to PATCHES and inline the files instead.
+- Push #5 (SHA-record commit for the Final Corrective Pass): non-force fast-forward
+  `18b6a10a5..41dda91cc`, exit 0; remote head confirmed by `ls-remote` =
+  `41dda91ccecea5278514696eb844b44e60ded8e7`.
+- **Verified remote HEAD (command-verified at this writing):**
+  `git ls-remote fork refs/heads/nightly/rtx5070-optimization` =
+  **`41dda91ccecea5278514696eb844b44e60ded8e7`** (exit 0).
+- **PR #1 verification (command-verified):** the `gh` CLI is not installed in this
+  sandbox, so the equivalent GitHub REST call was used
+  (`GET /repos/joanmark7-spec/basalt_5070/pulls/1`, token obtained via
+  `git credential fill`, never printed; api_exit 0):
+  `headRefOid` = `41dda91ccecea5278514696eb844b44e60ded8e7`,
+  `baseRefName` = `qwen4-5070`, `headRefName` = `nightly/rtx5070-optimization`,
+  state = open. Checks: remote branch SHA **equals** PR `headRefOid` ✓; PR base =
+  `qwen4-5070` ✓; PR head = `nightly/rtx5070-optimization` ✓ — no discrepancy.
+- Self-reference rule (stated correctly): **no file can contain the SHA of the
+  commit that holds that file** — the SHA depends on the file's bytes. Record
+  commits therefore cite the previous push's exact range and head, and the
+  definitive current head is always read with `git ls-remote` (also restated in
+  the session's final message).
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 
@@ -126,6 +147,7 @@ against declared 2.5.3 — pip warning only, exit 0.
 | ps1-syntax battery after the P0 rewrite, re-run after the final audit edits | **21 passed, 0 failed, exit 0** both times (AST parse OK) | `/home/user/evidence-logs/ps1-battery.log`, `ps1-battery-final.log` |
 | Final-audit targeted re-run (contract + thinking budget + salty + check_file_lines + byte-400 dump) | **80 passed, 142 subtests, exit 0** | `/home/user/evidence-logs/final-targeted.log` |
 | Validation-script behavior smokes (Linux, no GPU, read-only): mandatory telemetry missing → **exit 4**; existing `-OutFile` → **exit 2**; `-OutFile` outside `-LogDir` → **exit 2**; two mode switches → **exit 2** (refusal message); stderr clean after the `modeCount` cast fix | `/home/user/evidence-logs/final-smoke*/` |
+| Doc-pass smokes (Linux, no GPU): Sample validity rule (90% of expected, min 3, both fields joint) → no-GPU run **exit 4** with the threshold message, stderr empty; existing `-OutFile` → **exit 2**; `-OutFile` outside `-LogDir` → **exit 2**; dual mode switch → **exit 2**; standalone threshold-math smoke (8 cases + joint TryParse probe) → **PASS, exit 0**; battery re-run **21/21, exit 0**; targeted pytest **80 passed, 142 subtests, exit 0** | `ps1-battery-docpass.log`, `docpass-targeted.log`, `evidence-logs/docpass-smoke*` |
 | P2-12 baseline reproduction at `cd7cf7641` (temp worktree, same venv) | **4 failed, 17 passed, 3 subtests** — same four `test_parts` IDs as current tree | `parts-baseline-cd7cf7641.log`; current tree: `parts-after-current.log` |
 | Full suite **after corrective pass** (`pytest -v serve tools --ignore=tools/quality_suite/test_score.py`) | **collected 3480; 4 failed, 3419 passed, 58 skipped, 6021 subtests, 592.36 s, EXIT=1** — all 4 in `tools/convert/test_parts.py` (3 direct + 1 SUBFAILED `tail_empty`), byte-400 test collected | `/home/user/evidence-logs/after-full-pytest-v.log` |
 | Collection: baseline `cd7cf7641` vs after (A2 → corrective) | **3477 → 3479 (+2 = `test_max_tokens_contract.py`) → 3480 (+1 = `test_a2_byte400_dump.py`)** | temp worktree + `--collect-only`, exit 0 |

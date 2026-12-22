@@ -124,15 +124,20 @@ Registered on: ____:____ (date/time, before stage S1) — signature: ______
 | Stage | Fixed design (flags + parser lines) | Cells / repeats | Decision rule (from runbook R8) | Result |
 |---|---|---|---|---|
 | S1 | `--ple-io direct\|ram` `:52` × `--prefill auto\|8192` `:278` × context 16K/64K `:107`, rest preset defaults (`:231 :64 :211 :139`) | 8 cells × 3 repeats = 24 runs | record all; no selection | |
-| S2 | winning PLE mode from S1; `--prefill` 4096 / 6144 / 16384 `:278`; **both context sizes: 16K AND 64K** | 3 prefills × 2 contexts = 6 cells × 3 repeats = 18 runs | same winner rule | |
-| S3 | top two configs from S1+S2 (ranked by 64K median); **each config measured at BOTH context sizes: 16K AND 64K** | 5 measured repeats per config per context, ABBA order `A B B A A B B A A B` within each context block | winner rule below | |
+| S2 | winning PLE mode from S1; `--prefill` 4096 / 6144 / 16384 `:278`; **both context sizes: 16K AND 64K** | 3 prefills × 2 contexts = 6 cells × **3 repeats per candidate at both contexts** = 18 runs | **SCREENING, not final acceptance** — finalists = top two by the existing **64K median ranking** (S2 64K medians) | |
+| S3 | top two **finalists** from S2; **each at BOTH context sizes: 16K AND 64K** | **5 repeats per finalist at both contexts**, ABBA order `A B B A A B B A A B` within each context block | **FINAL evaluation — acceptance uses S3 measurements only**; winner rule below | |
 
-Winner rule (pre-registered): primary = **64K prefill throughput** (median);
-guardrail = **16K** — evaluated per finalist from its own five S3 16K repeats:
-winner's 16K median must not fall below the **best 16K median across all measured
-X1 cells (S1+S2+S3)** by more than that best 16K cell's own spread (max−min);
-spread gate = `median(win) − median(runner-up)` at 64K must
-exceed `max(spread_win, spread_runner_up)`; otherwise report **`needs more data`** —
+Winner rule (pre-registered, single-stage sample sources — no cross-stage pooling):
+primary = **64K prefill throughput** (median) — screening ranks by S2 64K medians,
+final acceptance by S3 64K medians; guardrail = **16K**, evaluated per finalist
+from its own five **S3 16K** repeats against the **best valid 16K baseline =
+highest 16K median among valid S2 screening cells** (each cell's three 16K
+repeats; invalid cell = any sample failing the validity rules), minus that
+baseline cell's own spread (max−min) — threshold unchanged; no valid S2 16K
+baseline → `needs more data`. Spread/stability gate at 64K uses **S3 samples
+only**: per finalist, median and spread (max−min) of its five S3 64K repeats;
+`median(win) − median(runner-up)` must exceed `max(spread_win, spread_runner_up)`
+— no S1/S2 samples pooled in. Otherwise report **`needs more data`** —
 never pick arbitrarily.
 
 Card amendments (new dated card only): ______________________

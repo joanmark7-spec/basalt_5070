@@ -176,20 +176,31 @@ below are FIXED; no post-hoc edits — a change = a new dated card.
 | Stage | Design | Decision rule (pre-registered) |
 |---|---|---|
 | **S1** | the 8 cells above, **3 repeats each**; everything else at preset defaults (`--drafter dflash2` `:231`, `--kv int8` `:64`, `--max-running 1` `:211`, `--seed` fixed `:139`) | record all 24 runs; no selection yet |
-| **S2** | for the **winning PLE mode** from S1: `--prefill` **4096 / 6144 / 16384** (`:278`), **measured at BOTH context sizes — 16K and 64K** — 3 repeats each (6 cells, 18 runs), same protocol | same winner rule as below, applied to these cells |
-| **S3** | the **top two configurations** (ranked by their 64K median from S1+S2), **each measured at BOTH context sizes — 16K and 64K** — **5 measured repeats** per context, **ABBA interleaving** within each context block: run order `A B B A A B B A A B` (exactly 5 repeats per config per context) | winner by the pre-registered rule below |
+| **S2** | for the **winning PLE mode** from S1: `--prefill` **4096 / 6144 / 16384** (`:278`), **three repeats per candidate at BOTH context sizes — 16K and 64K** (6 cells, 18 runs), same protocol | **SCREENING only — not final acceptance.** Finalists are selected by the existing **64K median ranking rule** (the primary metric below): top two candidates by their S2 64K medians |
+| **S3** | the **top two finalists** from S2, **five repeats per finalist at BOTH context sizes — 16K and 64K** (2 finalists × 2 contexts × 5 = 20 runs), **ABBA interleaving** within each context block: run order `A B B A A B B A A B` (exactly 5 repeats per config per context) | **FINAL evaluation: all acceptance math uses S3 measurements only** — winner by the pre-registered rule below |
 
-**Winner rule (pre-registered):**
+**Winner rule (pre-registered) — sample-source rule (no cross-stage pooling):**
+every statistic below is computed from a SINGLE stage's repeats: S2 feeds only the
+screening ranking and the 16K baseline; S3 feeds every final median and spread; S1
+is recording-only (its "no selection" cell rule means S1 samples never enter
+acceptance math).
+
 - **primary selection metric = 64K prefill throughput** (median of the repeats);
-- **16K prefill throughput is a guardrail**: the candidate's 16K median must not fall
-  below the best 16K median by more than that best cell's own spread (max−min).
-  **How it is evaluated:** each S3 finalist's 16K median comes from its own five S3
-  16K repeats; the **best 16K median** is the highest 16K prefill-throughput median
-  across ALL measured X1 cells (S1 + S2 + S3), and the spread used is that best
-  16K cell's own max−min of its repeats — evaluated per metric, at 16K only, and it
-  can only disqualify, never promote;
-- **spread gate:** `median(winner) − median(runner-up)` at 64K must exceed
-  `max(spread_winner, spread_runner_up)` (spread = max−min of that config's repeats);
+  S2 screening ranks candidates by their **S2 64K medians**, and the final
+  acceptance ranking uses the **S3 64K medians**;
+- **16K prefill throughput is a guardrail**: the finalist's **S3 16K median**
+  (its own five S3 16K repeats) must not fall below the **best valid 16K
+  baseline** by more than **that baseline cell's own spread (max−min)**.
+  **Definition:** the best valid 16K baseline = the highest 16K median among
+  **valid S2 screening cells** (each cell's own three 16K repeats; a cell is
+  invalid if any of its samples fails the validity rules) — the threshold itself
+  is unchanged; if no valid S2 16K baseline exists → `needs more data`.
+  Evaluated at 16K only; it can only disqualify, never promote;
+- **spread gate (stability), 64K — S3 samples only:** per finalist, `median` and
+  `spread` (max−min) come from that finalist's **five S3 64K repeats**;
+  `median(winner) − median(runner-up)` must exceed
+  `max(spread_winner, spread_runner_up)`. **No S1 or S2 samples are pooled into
+  these statistics** (the protocol requires S3 for final evaluation);
 - if no configuration clears all of the above → report **`needs more data`** —
   **never** select one arbitrarily.
 
@@ -229,7 +240,7 @@ where a value is still `[OWNER CONFIRM]`.
 
 | X | Question | Parser citations | Status in this runbook |
 |---|---|---|---|
-| **X1** | **PLE × prefill × context matrix** (S1: `direct\|ram` × `auto\|8192` × 16K/64K, 8 cells × 3; S2: prefill 4096/6144/16384 for the winning PLE mode; S3: top two, 5 repeats, ABBA) — pre-registered winner rule, 64K primary / 16K guardrail / spread gate / `needs more data` | `:52`, `:278`, `:107`, `:64`, `:211`, `:231`, `:139` | **in (R8), restored definition** |
+| **X1** | **PLE × prefill × context matrix** (S1: `direct\|ram` × `auto\|8192` × 16K/64K, 8 cells × 3, recording-only; S2: prefill 4096/6144/16384 for the winning PLE mode at both contexts, 3 repeats — SCREENING, finalists by 64K median; S3: top two finalists at both contexts, 5 repeats, ABBA — FINAL evaluation) — pre-registered winner rule, 64K primary / 16K guardrail (S3 16K vs best valid S2 16K baseline) / spread gate from S3 64K samples only / `needs more data` | `:52`, `:278`, `:107`, `:64`, `:211`, `:231`, `:139` | **in (R8), restored definition** |
 | X2 | drafter/spec: off vs MTP vs DFlash2 | `:228`, `:231` | in (R7 pairs) |
 | X3 | concurrency shape: `--max-running 1` vs `2` | `:211` | in (R7 pairs) |
 | X4 | PLE IO: `direct` vs `ram` | `:52-53` | **in** (R10 minimal path, after X1 S1) |

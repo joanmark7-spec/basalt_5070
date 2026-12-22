@@ -41,6 +41,14 @@ Modes (exactly one; none given = Check):
        -IdleReferenceFile <sample.csv> -IdleUtilTolerancePct <pct> -IdleVramToleranceMiB <n>
   pwsh -File scripts/windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Run `
        -IdleReferenceFile <sample.csv> -IdleUtilTolerancePct <pct> -IdleVramToleranceMiB <n> [-PackPath <path>]
+
+Output rules (never overwrite anything):
+  - -OutFile must resolve INSIDE -LogDir; the script REFUSES (exit 2) any path
+    outside it, any existing file, and creates CSV/summary/log files exclusively
+    (CreateNew semantics) - existing logs are never overwritten.
+  - -Sample exits 0 only when the MANDATORY telemetry (utilization.gpu and
+    memory.used) produced at least one numeric sample each; otherwise it exits 4.
+    A missing/empty ComputeApps column alone (normal under WDDM) never fails it.
 #>
 [CmdletBinding()]
 param(
@@ -50,7 +58,7 @@ param(
     [switch]$Sample,                       # fixed-duration telemetry -> CSV + min/median/max; usable while GPU busy
     [int]$SampleSeconds = 30,
     [double]$IntervalSeconds = 1.0,
-    [string]$OutFile,                      # optional CSV path (defaults into -LogDir)
+    [string]$OutFile,                      # optional CSV path; if given it MUST resolve INSIDE -LogDir
     [switch]$Preflight,                    # idle gate BEFORE benchmarking (no server involved)
     [string]$IdleReferenceFile,            # required for -Preflight and -Run: an earlier Sample CSV
     [double]$IdleUtilTolerancePct = -1,    # required (>=0): owner-configured, current util <= ref median + this
@@ -62,7 +70,7 @@ param(
 $ErrorActionPreference = "Continue"
 
 # ---- mode selection -------------------------------------------------------
-$modeCount = [int]$Check + [int]$Sample + [int]$Preflight + [int]$Run
+$modeCount = [int]$Check.IsPresent + [int]$Sample.IsPresent + [int]$Preflight.IsPresent + [int]$Run.IsPresent
 if ($modeCount -gt 1) {
     Write-Host "REFUSE: give exactly one of -Check, -Sample, -Preflight, -Run."
     exit 2
@@ -405,10 +413,27 @@ if ($Mode -eq "Sample") {
     if ($csv.StartsWith($repoFull, [StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "REFUSE: -OutFile must be outside the repo tree ($repoFull); got $csv"; exit 2
     }
+    if ($OutFile -and -not $csv.StartsWith($logFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "REFUSE: -OutFile must resolve INSIDE -LogDir ($logFull); got $csv"; exit 2
+    }
+    if (Test-Path -LiteralPath $csv) {
+        Write-Host "REFUSE: output file already exists - existing logs are never overwritten: $csv"; exit 2
+    }
+    if (Test-Path -LiteralPath ($csv + ".summary.txt")) {
+        Write-Host "REFUSE: summary file already exists - existing logs are never overwritten: $csv.summary.txt"; exit 2
+    }
     $csvDir = Split-Path -Parent $csv
     if ($csvDir -and -not (Test-Path $csvDir)) { New-Item -ItemType Directory -Force -Path $csvDir | Out-Null }
     $cols = "Timestamp,UtilPct,UsedVRAM_MiB,SMClock_MHz,MemClock_MHz,Temp_C,Power_W,PCIeGenCur,PCIeGenMax,PCIeWidthCur,PCIeWidthMax,ThrottleReasons,ComputeApps"
-    Set-Content -Path $csv -Value $cols -Encoding utf8
+    # CreateNew = create exclusively; refuses if the file appeared in between (race-safe).
+    try {
+        $fs = [IO.File]::Open($csv, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $sw = New-Object IO.StreamWriter($fs)
+        $sw.WriteLine($cols)
+        $sw.Dispose(); $fs.Dispose()
+    } catch {
+        Write-Host "REFUSE: cannot create output exclusively (file exists?): $csv"; exit 2
+    }
     $rows = @()
     $deadline = (Get-Date).AddSeconds($SampleSeconds)
     $n = 0; $lastGpuCode = $null; $lastAppCode = $null; $fail = 0
@@ -461,10 +486,34 @@ if ($Mode -eq "Sample") {
     $summary += ("ThrottleReasons distinct: " + ((@($rows | ForEach-Object { $_[11] } | Sort-Object -Unique)) -join " ; "))
     $summary += ("ComputeApps distinct: " + ((@($rows | ForEach-Object { $_[12] } | Sort-Object -Unique)) -join " ; "))
     $summaryPath = $csv + ".summary.txt"
-    Set-Content -Path $summaryPath -Value $summary -Encoding utf8
+    try {
+        $fs2 = [IO.File]::Open($summaryPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $sw2 = New-Object IO.StreamWriter($fs2)
+        foreach ($line in $summary) { $sw2.WriteLine($line) }
+        $sw2.Dispose(); $fs2.Dispose()
+    } catch {
+        Write-Host "REFUSE: summary file already exists - existing logs are never overwritten: $summaryPath"; exit 2
+    }
     $summary | ForEach-Object { Write-Host $_ }
     Write-Host "summary written: $summaryPath"
     Write-Host "NOTE: an empty/UNAVAILABLE ComputeApps column is NEVER read as an idle GPU."
+
+    # Mandatory telemetry check: Sample fails closed if utilization.gpu or
+    # memory.used never produced a numeric sample. Missing ComputeApps alone
+    # (normal under WDDM - the list is informational) is NOT a failure.
+    $utilCount = 0; $vramCount = 0
+    foreach ($r in $rows) {
+        $d = 0.0
+        if ([double]::TryParse($r[1], [ref]$d)) { $utilCount++ }
+        $d = 0.0
+        if ([double]::TryParse($r[2], [ref]$d)) { $vramCount++ }
+    }
+    if ($utilCount -eq 0 -or $vramCount -eq 0) {
+        Write-Host ("SAMPLE RESULT: FAIL - mandatory telemetry unavailable (utilization.gpu numeric samples={0}, memory.used numeric samples={1}) -> exit 4." -f $utilCount, $vramCount)
+        Write-Host "ComputeApps alone being empty/UNAVAILABLE does NOT fail this check (WDDM)."
+        exit 4
+    }
+    Write-Host ("SAMPLE RESULT: OK ({0} samples; utilization.gpu numeric={1}, memory.used numeric={2})." -f $n, $utilCount, $vramCount)
     exit 0
 }
 
@@ -498,6 +547,9 @@ if ($Mode -eq "Run") {
         exit 5
     }
     $benchLog = Join-Path $logFull ("bench-run-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
+    if (Test-Path -LiteralPath $benchLog) {
+        Write-Host "REFUSE: bench log already exists - existing logs are never overwritten: $benchLog"; exit 2
+    }
     Write-Host "executing the BASELINE.md procedure: scripts\bench-5070.bat (log: $benchLog)"
     # Everything the bench writes lands under <LOG_DIR>: bench-5070.bat builds
     # OUTDIR as "%BENCH_OUT_ROOT%\\%STAMP%" (bench-5070.bat, unique-result-directory

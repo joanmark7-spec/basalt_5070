@@ -98,14 +98,22 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   `headRefOid` = `aeaee8a792b89f48bb71addbbc265aae9e5a522d` = remote branch SHA ✓,
   `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
   state = open ✓.
+- Push #10 (Final Audit Closure, findings 1-2: this handoff history + plan row 6):
+  non-force fast-forward `aeaee8a79..5165f3fa5`, exit 0 (2 commits: `caf267e76`
+  handoff, `5165f3fa5` optimization-plan). `ls-remote` = `5165f3fa5cabe40a06ddb4e20c98f0743374e860`
+  (exit 0). PR #1 after the push — both responses: attempt 1 (cache-busted,
+  api_exit 0) returned the previous `aeaee8a79…` (edge-cache lag); attempt 2
+  (api_exit 0) returned `headRefOid` = `5165f3fa5cabe40a06ddb4e20c98f0743374e860`
+  = remote branch SHA ✓, `baseRefName` = `qwen4-5070` ✓,
+  `headRefName` = `nightly/rtx5070-optimization` ✓, state = open ✓.
 - Self-reference limitation (stated accurately): **a commit cannot contain its
   own final SHA in a file it commits** — the SHA is computed over the file's
   bytes, so writing it in would change it. Record commits therefore cite the
   previous push's exact range and head (`9e5a8db26..a9bf04da8`,
-  `a9bf04da8..497842d33`, `497842d33..aeaee8a79` above); each record commit is
-  itself docs-only on top of the head it records, no SHA is claimed as a final
-  head unless independently verified with `git ls-remote` (restated in the
-  session's final message).
+  `a9bf04da8..497842d33`, `497842d33..aeaee8a79`, `aeaee8a79..5165f3fa5` above);
+  each record commit is itself docs-only on top of the head it records, no SHA
+  is claimed as a final head unless independently verified with `git ls-remote`
+  (restated in the session's final message).
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 

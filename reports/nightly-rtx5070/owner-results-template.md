@@ -58,71 +58,97 @@ reason. Exit codes are the ones printed by the command itself, read immediately.
 | Throttle reasons seen (distinct) | |
 | ComputeApps column (distinct; never = idle proof) | |
 
-## 4. R6 — preflight + test server + bench procedure
+## 4. R6 — idle gate + standalone bench (no server, no PID)
 
 | Field | Value |
 |---|---|
-| `-VramThresholdMiB` chosen (from §3 median + headroom) | [OWNER CONFIRM] |
-| Preflight exit code (0 pass / 2 param / 3 port / 4 VRAM) | |
+| R0b recorded BEFORE the owner stopped 8085? (must be yes) | |
+| `-IdleUtilTolerancePct` chosen (vs §3 util median) | [OWNER CONFIRM] |
+| `-IdleVramToleranceMiB` chosen (vs §3 VRAM median) | [OWNER CONFIRM] |
+| Preflight exit code (0 pass / 2 param / 3 = 8085 up / 4 = gate fail) | |
 | Refusals observed (none expected on a clean run) | |
-| `<TEST_PORT>` used (never 8085) | |
-| Test server PID / start time / listener verified | |
-| `bench-5070.bat` log path | |
+| Owner stopped 8085 manually? (must be yes; script never stops it) | |
+| `BENCH_OUT_ROOT` set to `<LOG_DIR>` by the script? | |
+| `bench-5070.bat` tee log path (under `<LOG_DIR>`) | |
+| Bench outputs location (must be `<LOG_DIR>\<stamp>`, never in the repo) | |
 | `[bench-5070.bat]` exit code | |
-| 8085 server untouched? (must be yes) | |
+| 8085 server untouched by the scripts? (must be yes) | |
 
 ## 5. R7 — paired blocks (order fixed: AB, BA, AB, BA, AB; each letter = second of two runs)
 
-Per-block raw values (same metric column repeated per metric below; duplicate this
-table per metric — decode tok/s, prefill tok/s, accept rate, peak VRAM):
+**One table per metric — metrics are judged separately, never combined.**
+Copy the block table below once per metric and write the direction next to its name:
 
-| Block | Order | A value (2nd run) | B value (2nd run) | delta = B−A | Throttle reasons during block | Thermal suspect? |
-|---|---|---|---|---|---|---|
-| 1 | AB | | | | | |
-| 2 | BA | | | | | |
-| 3 | AB | | | | | |
-| 4 | BA | | | | | |
-| 5 | AB | | | | | |
+- throughput (**higher better**): decode tok/s, prefill tok/s, accept rate
+- time/latency (**lower better**): TTFT, per-token latency
+- memory (**lower better**): peak VRAM, peak RAM
 
-Criterion evaluation (all three required for IMPROVED):
+| Block | Order | A value (2nd run) | B value (2nd run) | delta = B−A | better-signed delta | Throttle reasons | Thermal suspect? |
+|---|---|---|---|---|---|---|---|
+| 1 | AB | | | | | | |
+| 2 | BA | | | | | | |
+| 3 | AB | | | | | | |
+| 4 | BA | | | | | | |
+| 5 | AB | | | | | | |
+
+(`better-signed delta` = delta for throughput; `−delta` for latency/memory.)
+
+Criterion evaluation **per metric** (all three required for IMPROVED on that metric):
 
 | Check | Result (PASS/FAIL) |
 |---|---|
-| 1. Same delta sign in ≥4/5 blocks | |
-| 2. AB-order subset and BA-order subset agree on median sign | |
-| 3. `median(delta) > (max−min)/2` | |
+| 1. better-signed delta same sign in ≥4/5 blocks | |
+| 2. AB-order and BA-order subsets agree on median sign | |
+| 3. `abs(median(delta)) > (max−min)/2` for this metric | |
 
-| Medians | Value |
+| Per-metric medians | Value |
 |---|---|
 | median(delta) **WITH** all blocks | |
 | median(delta) **WITHOUT** thermal-suspect blocks | |
-| Verdict (IMPROVED / REGRESSED / NO CLAIM) | |
+| Verdict for THIS metric (IMPROVED / REGRESSED / NO CLAIM) | |
+
+Final per-metric scoreboard (no aggregate score exists):
+
+| Metric (direction) | Verdict |
+|---|---|
+| decode tok/s (up) | |
+| prefill tok/s (up) | |
+| accept rate (up) | |
+| TTFT / latency (down) | |
+| peak VRAM (down) | |
 
 ## 6. R8 — X1 pre-registration card (fill BEFORE any X1 data; no post-hoc edits)
 
 Registered on: ____:____ (date/time, before stage S1) — signature: ______
 
-| Stage | Fixed config (flags + parser lines) | Ladder points (pre-chosen) | Decision rule (from runbook R8) | Result |
+| Stage | Fixed design (flags + parser lines) | Cells / repeats | Decision rule (from runbook R8) | Result |
 |---|---|---|---|---|
-| S1 baseline | preset B1 (`:231 :64 :52 :211`) | — | CV ≤5% across repeats or card void | |
-| S2 ladder | `--resident-experts :395`, rest = S1 | low / med / high: ______ | largest passing R7 vs S1 | |
-| S3 confirm | best-of-S2 vs S1, full R7 pairing | — | R7 three rules | |
+| S1 | `--ple-io direct\|ram` `:52` × `--prefill auto\|8192` `:278` × context 16K/64K `:107`, rest preset defaults (`:231 :64 :211 :139`) | 8 cells × 3 repeats = 24 runs | record all; no selection | |
+| S2 | winning PLE mode from S1; `--prefill` 4096 / 6144 / 16384 `:278` | 3 cells × 3 repeats | same winner rule | |
+| S3 | top two configs from S1+S2 | 5 measured repeats each, order `A B B A A B B A A B` (ABBA) | winner rule below | |
+
+Winner rule (pre-registered): primary = **64K prefill throughput** (median);
+guardrail = **16K** (winner's 16K median not below the best 16K median by more than
+that cell's spread); spread gate = `median(win) − median(runner-up)` at 64K must
+exceed `max(spread_win, spread_runner_up)`; otherwise report **`needs more data`** —
+never pick arbitrarily.
 
 Card amendments (new dated card only): ______________________
 
-## 7. Experiment log X1–X9
+## 7. Experiment log X1–X10
 
-| X | Date | Config A | Config B | R7 criterion result | Verdict (IMPROVED/REGRESSED/NO CLAIM/DEFERRED) | Notes |
+| X | Date | Config A | Config B | R7 criterion result (per metric) | Verdict (IMPROVED/REGRESSED/NO CLAIM/NEEDS MORE DATA/DEFERRED) | Notes |
 |---|---|---|---|---|---|---|
-| X1 residency | | | | | DEFERRED | |
+| X1 PLE × prefill × context matrix (S1–S3) | | — (8-cell matrix) | — | per-metric | DEFERRED | pre-registered card §6 |
 | X2 drafter/spec | | | | | DEFERRED | |
 | X3 max-running | | | | | DEFERRED | |
-| X4 PLE direct/ram | | | | | DEFERRED | minimal path (R10) |
+| X4 PLE direct/ram | | | | | DEFERRED | after X1 S1 (R10) |
 | X5 ncu profile gate | | | | | DEFERRED | external tool, UNVERIFIED by agent |
 | X6 KV int8/nvfp4 | | | | | DEFERRED | |
 | X7 prefill chunk | | | | | DEFERRED | |
 | X8 prefill-cpu-share | | | | | DEFERRED | |
 | X9 pool workers/affinity | | | | | DEFERRED | value `p-cores` per parser `:384` |
+| X10 resident-experts ladder (SEPARATE from X1) | | | | | DEFERRED | never a substitute for X1 |
 
 ## 8. R9 — quality gates (a speed claim dies without these)
 

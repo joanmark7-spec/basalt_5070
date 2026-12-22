@@ -5,22 +5,26 @@ Target: Swift-Qwen4-35B-A3B-NVFP4 pack (name [OWNER CONFIRM]) on the owner's PC
 everything below is executed by the owner; the agent only authored and statically
 validated it.
 
-**Standing safety (applies to every step):** no installs, no registry/settings/
-pagefile/affinity/power-plan/HAGS changes, no clock or power limits, no process is
-ever killed — including the owner's server on **8085** (the owner stops it personally
-if a step says so); test servers use **`<TEST_PORT>` which is never 8085**; GPU work
-is strictly sequential (one workload at a time); every native exit code is read and
-printed immediately (`$LASTEXITCODE` in the same command); `nvidia-smi` field names,
-the `-q` format, WDDM process visibility and `HwSchMode` are **UNVERIFIED by agent**
-and resolved at runtime by the scripts; any missing data is `UNAVAILABLE`, never read
-as "GPU free". External tools (`nvidia-smi`, `ncu`, `vswhere`) are UNVERIFIED by agent.
+- **standing safety (applies to every step):** no installs, no registry/settings/
+  pagefile/affinity/power-plan/HAGS changes, no clock or power limits, no process is
+  ever killed — including the owner's server on **8085**: the owner stops it
+  **manually, in its own window, after R0b is recorded and before R6**; the benchmark
+  path has **no HTTP server at all** (B1–B7 are standalone `basalt-bench.exe` runs
+  through `scripts\bench-5070.bat`), so only one inference process ever runs;
+  GPU work is strictly sequential; every native exit code is read and printed
+  immediately (`$LASTEXITCODE` in the same command); `nvidia-smi` field names,
+  the `-q` format, WDDM process visibility and `HwSchMode` are **UNVERIFIED by agent**
+  and resolved at runtime by the scripts; any missing data is `UNAVAILABLE`, never read
+  as "GPU free" and never used as proof of idleness. External tools (`nvidia-smi`,
+  `ncu`, `vswhere`) are UNVERIFIED by agent. Benchmark outputs and logs always land in
+  `<LOG_DIR>` (the scripts set `BENCH_OUT_ROOT`; nothing is written to the repository).
 
 **PRIMARY vs FALLBACK:** steps run the F4 scripts under `scripts/`; every manual
 equivalent is labeled `FALLBACK for R<n>` and lists the same items one by one.
 
 ## Flag citations (parser = source of truth; never invent a value)
 
-| Flag | Parser line (grade A) | Notes |
+| Flag | Parser line (file:line, read this session) | Notes |
 |---|---|---|
 | `--model FILE` | `data/flags.toml:41` | |
 | `--kv FORMAT` | `data/flags.toml:64` | preset uses `int8` |
@@ -71,7 +75,9 @@ CommandLine — never Stop-Process):
 | `--config` file | _(path + contents)_ | — | `[OWNER CONFIRM]` |
 
 Redact any API key (`--api-key`, `data/flags.toml:536`) before writing it down.
-This step only READS. The test server in R6 runs on `<TEST_PORT>` (≠8085).
+This step only READS, and it happens **before** the owner stops the 8085 server
+(R6 step 1). The benchmark path itself has no server at all — R6 runs standalone
+`basalt-bench` after 8085 is down.
 
 ## R1 — Toolchain check
 **PRIMARY:** `pwsh -File scripts\windows-release-build.ps1 -LogDir <LOG_DIR>` (check-only default: PS7, cmake, ninja, vswhere/MSVC, nvcc from `-CudaDir`/CUDA_PATH/PATH, preset + bench files, optional pack existence).
@@ -82,7 +88,7 @@ This step only READS. The test server in R6 runs on `<TEST_PORT>` (≠8085).
 ## R2 — Build
 **PRIMARY:** `pwsh -File scripts\windows-release-build.ps1 -LogDir <LOG_DIR> -Build` → runs `cmake --workflow --preset qwen4-5070` (workflow defined in root `CMakePresets.json`; configure preset sets `BASALT_MODELS=qwen4exp`, `BASALT_CPU_NO_AVX512=ON`, `cmake/presets/Windows.json:13-19`) and prints the workflow's exit code.
 **FALLBACK for R2:** `cmake --workflow --preset qwen4-5070` by hand, then `echo $?`.
-Note (grade A): `BASELINE.md` §0 writes `cmake --workflow --preset release -DBASALT_MODELS=qwen4exp` — `cmake --workflow` takes no `-D` and the fork's own `qwen4-5070` workflow already sets `qwen4exp`; use the fork preset. (BASELINE.md left unedited — outside this task's file list.)
+Note (source-verified): `BASELINE.md` §0 writes `cmake --workflow --preset release -DBASALT_MODELS=qwen4exp` — `cmake --workflow` takes no `-D` and the fork's own `qwen4-5070` workflow already sets `qwen4exp`; use the fork preset. (BASELINE.md left unedited — outside this task's file list.)
 
 ## R3 — Pack verification
 **PRIMARY (existing tool):** `scripts\verify-model.ps1 -Path <MODELS_DIR>\Swift-Qwen4-35B-A3B-NVFP4.basalt -ExpectedSize <bytes> -ExpectedSha <hex64>` — prints `size check: MATCH/MISMATCH`, `sha check: MATCH/MISMATCH`, exit 0/1 (behavior proven by `scripts/tests/test-ps1-syntax.ps1`,21/21).
@@ -97,37 +103,94 @@ Expected size/SHA come from the HF card (recorded grade B in `docs/fork-5070/AUD
 **PRIMARY:** `pwsh -File scripts\windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Sample -SampleSeconds 60` → CSV + `min/median/max` summary in `<LOG_DIR>` (GPU util, used VRAM, SM/mem clocks, temp, power, throttle reasons, PCIe gen/width, compute-process list; per-interval `nvidia-smi` exit codes printed; empty process list is never read as idle).
 **FALLBACK for R5:** manual `nvidia-smi --query-gpu=… --format=csv` once per minute for60 s into a CSV with the same columns; missing fields marked `UNAVAILABLE`.
 
-## R6 — Preflight, start the test server, run the benchmark procedure
-1. Owner picks `-VramThresholdMiB` from R5's used-VRAM median plus headroom **[OWNER CONFIRM]**.
-2. **PRIMARY:** `pwsh -File scripts\windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Preflight -IdleReferenceFile <R5.csv> -VramThresholdMiB <n> -TestPort <TEST_PORT>` — refuses if `TestPort==8085`, if `TestPort` or `8085` has a listener, or if used VRAM > threshold / `UNAVAILABLE` (exit codes2/3/4 printed). 8085's owner is stopped ONLY by the owner, personally, if the preflight demands it.
-3. On PASS, the **owner starts the test server in their own window**: `bin\basalt serve --port <TEST_PORT> …` (`--port` `data/flags.toml:500`, `--host` `:494`, `--config` `:473`; args recorded vs the preset as in R0b). Nothing in this runbook ever starts/stops a server.
-4. **PRIMARY:** `… -Run -ServerPid <pid> -TestPort <TEST_PORT>` — verifies the `<TEST_PORT>` listener belongs to that PID, records its start time, then executes **only** the procedure `docs/fork-5070/BASELINE.md` names (`scripts\bench-5070.bat`, exit code printed; `-PackPath` passes the pack path the bat itself documents). If that bat is missing, the script says `NO PROCEDURE` and the manual fallback below is used — no other procedure is invented.
-**FALLBACK for R6:** `Get-NetTCPConnection -LocalPort <TEST_PORT> -State Listen` (confirm `OwningProcess`), record `Get-Process -Id <pid>.StartTime`, then run `scripts\bench-5070.bat` by hand and read its exit code immediately.
+## R6 — Idle gate (owner stops 8085), run the standalone benchmark
+**Execution model:** B1–B7 are **standalone `basalt-bench.exe` runs** launched by
+`scripts\bench-5070.bat` (`BASELINE.md` §2 names that bat; the bat invokes `%BENCH%`
+directly with the preset's parameters). There is **no HTTP server** in the benchmark
+path — no test port, no server PID. One inference process at a time: the owner's own
+**8085 server is stopped manually by the owner after R0b and before this step** —
+this runbook and its scripts never stop anything.
+
+1. **Sequence:** R0b is recorded while 8085 is still up; only then does the owner
+   stop it in its own window.
+2. Owner picks the two tolerances (both explicit, owner-configured, `[OWNER CONFIRM]`):
+   `-IdleUtilTolerancePct` and `-IdleVramToleranceMiB` — the gate allows current
+   telemetry up to *R5 idle median + tolerance* for each.
+3. **PRIMARY — Preflight (idle gate only):**
+   `pwsh -File scripts\windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Preflight -IdleReferenceFile <R5.csv> -IdleUtilTolerancePct <pct> -IdleVramToleranceMiB <n>`
+   — **fails closed**: exit 2 = missing parameters; exit 3 = 8085 still listening or
+   the port probe is unknown; exit 4 = idle reference missing/unparseable, util or
+   VRAM telemetry `UNAVAILABLE`, or either value above *median + tolerance*.
+   The WDDM compute-process list is never used as an idleness proof.
+4. **PRIMARY — Run:** the same command with `-Run … [-PackPath <path>]` — re-checks
+   the identical idle gate (fail closed), then executes **only**
+   `scripts\bench-5070.bat`, with **`BENCH_OUT_ROOT` set to `<LOG_DIR>`** by the
+   script (verified mechanism: the bat's unique-result-directory block —
+   `OUTDIR=%BENCH_OUT_ROOT%\%STAMP%` — and `bench-5070.sh:73`; without it the
+   default `bench-results\bench-5070\%STAMP%` would land **inside the repo** and is
+   never used). `[bench-5070.bat] exit=N` is printed immediately; the bat's stdout is
+   tee'd to `<LOG_DIR>\bench-run-<ts>.log`. If the bat is missing the script prints
+   `NO PROCEDURE` and the fallback below is used — no other procedure is invented.
+   **FALLBACK for R6:** confirm `Get-NetTCPConnection -LocalPort 8085 -State Listen`
+   returns nothing; then `$env:BENCH_OUT_ROOT="<LOG_DIR>"; scripts\bench-5070.bat`
+   from the repo root, reading its exit code immediately.
+
+Check and Sample modes are **not gated** — they stay usable while the GPU is busy;
+only Preflight/Run apply the idle gate (P0-5).
 
 ## R7 — Paired A/B blocks (spread-based criterion)
 Reference A = the current agreed config (start: preset B1 defaults); candidate B = the knob under test (any X below). **Order is fixed: AB, BA, AB, BA, AB — five blocks.** Each letter-run follows `BASELINE.md` §2: run the config **twice, take the second** (first warms caches/profile); `--max-running 1`, fixed `--seed` (`flags.toml:139`), same context depth per block. Record per run: decode tok/s (conversation/structured/prose), prefill tok/s at the block's depth, draft accept rate, peak VRAM — into the results template.
 
-Per block: `delta = B − A` (second-of-two values). **Improvement is claimed only if all three hold:**
-1. `delta` has the same sign in **≥4 of 5** blocks;
-2. the three AB-order blocks and the two BA-order blocks agree on the **median sign** (order-bias check — a sign that flips with order = no claim);
-3. `median(delta) > (max(delta) − min(delta)) / 2` — the median gain must exceed half the observed spread (the noise floor of this protocol).
+Per block: `delta = B − A` (second-of-two values). **Every metric is judged
+SEPARATELY, in its own direction — metrics are never combined into one score:**
 
-If throttle reasons were active in a block (R4/R5 telemetry), report the medians
-**both with and without** that block and never claim an improvement the
+| Metric class | Examples | Better means | delta sign that favors B |
+|---|---|---|---|
+| throughput — higher is better | decode tok/s, prefill tok/s, accept rate | up | **positive** `delta` |
+| time/latency — lower is better | TTFT, per-token latency | down | **negative** `delta` |
+| memory — lower is better | peak VRAM, peak RAM | down | **negative** `delta` |
+
+For **each metric separately**, an improvement is claimed only if all three hold
+(`better-signed delta` = delta flipped to the metric's favorable direction above):
+1. `better-signed delta` has the same sign in **≥4 of 5** blocks;
+2. the three AB-order blocks and the two BA-order blocks agree on the **median sign**
+   (order bias — a sign that flips with order = no claim for that metric);
+3. `|median(delta)| > (max(delta) − min(delta)) / 2` — the median gain must exceed
+   half the observed spread **of that metric** (its noise floor).
+
+A config can win on one metric and lose on another: report each verdict in its own
+row of the template; never merge them into an ambiguous positive-delta rule.
+
+If throttle reasons were active in a block (R4/R5 telemetry), report each metric's
+medians **both with and without** those blocks and never claim a metric the
 without-suspect median fails. Fail = report the regression, do not re-run to fish.
 
-## R8 — X1, the pre-registered staged experiment
-Before any X1 data exists, copy the X1 card from `owner-results-template.md` and fill
-the stages (values are FIXED here; no post-hoc edits — a change = a new dated card):
+## R8 — X1, the pre-registered staged experiment (restored definition)
+Before any X1 data exists, copy the X1 card from `owner-results-template.md`. Values
+below are FIXED; no post-hoc edits — a change = a new dated card.
 
-| Stage | Config (flags with parser lines) | Decision rule (pre-registered) |
+**X1 factors (Stage 1):** `--ple-io direct|ram` (`flags.toml:52`) ×
+`--prefill auto|8192` (`:278`) × context **16K / 64K** (`--max-context` `:107`)
+= **8 cells, 3 repeats each** (24 runs).
+
+| Stage | Design | Decision rule (pre-registered) |
 |---|---|---|
-| S1 baseline stability | preset B1 (`--drafter dflash2` `:231`, `--kv int8` `:64`, `--ple-io direct` `:52`, `--max-running 1` `:211`) | two runs, second taken; CV of decode tok/s across S1 repeats ≤5% or the card is void (measurement noise too high) |
-| S2 residency ladder | `--resident-experts` `:395` at owner-chosen ladder points (low/medium/high), everything else S1 | pick the largest residency whose R7 criterion passes vs S1; if none passes, S1 stays |
-| S3 confirm | best-of-S2 vs S1 under the full R7 AB,BA,AB,BA,AB | improvement only per R7's three rules |
+| **S1** | the 8 cells above, **3 repeats each**; everything else at preset defaults (`--drafter dflash2` `:231`, `--kv int8` `:64`, `--max-running 1` `:211`, `--seed` fixed `:139`) | record all 24 runs; no selection yet |
+| **S2** | for the **winning PLE mode** from S1: `--prefill` **4096 / 6144 / 16384** (`:278`), 3 repeats each, same context/protocol | same winner rule as below, applied to these cells |
+| **S3** | the **top two configurations** overall, **5 measured repeats** each, **ABBA interleaving**: run order `A B B A A B B A A B` (exactly 5 repeats per config) | winner by the pre-registered rule below |
 
-X1 = residency on 12 GB (optimization-plan §2 row 1). Record every stage in the
-template before looking at the next stage's numbers.
+**Winner rule (pre-registered):**
+- **primary selection metric = 64K prefill throughput** (median of the repeats);
+- **16K prefill throughput is a guardrail**: the candidate's 16K median must not fall
+  below the best 16K median by more than that best cell's own spread (max−min);
+- **spread gate:** `median(winner) − median(runner-up)` at 64K must exceed
+  `max(spread_winner, spread_runner_up)` (spread = max−min of that config's repeats);
+- if no configuration clears all of the above → report **`needs more data`** —
+  **never** select one arbitrarily.
+
+The **resident-experts experiment is separate (X10)** — it is not part of X1 and
+never substitutes for it. Record every stage in the template before looking at the
+next stage's numbers.
 
 ## R9 — Quality gates (parallel to any speed claim)
 1. Draft accept rate and average draft length per config (B4 `--spec 0` `:228` is the no-drafter floor) — from the bench logs.
@@ -135,11 +198,18 @@ template before looking at the next stage's numbers.
 3. A real Claude Code session 30–60 min on the candidate config: tool-call count, parse errors, context length (`BASELINE.md` §3) — **zero tool-calling regressions** is a hard gate (`BASELINE.md` §5).
 A speed gain that fails any gate is discarded.
 
-## R10 — Minimal path (time-boxed owner order)
-**R0b → X1 Stage 1 → X4** — record the existing8085 server (R0b), establish the S1
-baseline (R8 S1 under the R7 protocol), then the PLE IO A/B:
-**X4 = `--ple-io direct` vs `ram`** (`flags.toml:52-53`, BASELINE B5: RAM cost
-~10.7 GiB vs NVMe reads) with the R7 pairing. Everything else waits.
+## R10 — Minimal path (restored sequence)
+**R0b → R2 → R3 → R4 → R5 → R6 → X1 Stage 1 → X4**
+
+1. **R0b** — record the existing 8085 server's configuration *while it still runs*
+   (before the owner stops it manually);
+2. **R2** build · **R3** pack verify · **R4** platform state · **R5** idle Sample;
+3. **R6** — owner stops 8085 manually, then the idle-gated standalone benchmark;
+4. **X1 Stage 1** — the 8-cell PLE × prefill × {16K,64K} matrix (R8);
+5. **X4** — `--ple-io direct` vs `ram` (`flags.toml:52-53`, BASELINE B5: RAM cost
+   ~10.7 GiB vs NVMe reads) under the R7 pairing.
+
+Everything else (X2, X3, X6–X10) waits until this sequence is done.
 
 ## R11 — Record and commit
 Copy `reports/nightly-rtx5070/owner-results-template.md` → fill every table (raw
@@ -154,15 +224,16 @@ where a value is still `[OWNER CONFIRM]`.
 
 | X | Question | Parser citations | Status in this runbook |
 |---|---|---|---|
-| X1 | residency ladder (pre-registered, R8) | `:395`, `:64`, `:52`, `:211` | **in** (R8) |
+| **X1** | **PLE × prefill × context matrix** (S1: `direct\|ram` × `auto\|8192` × 16K/64K, 8 cells × 3; S2: prefill 4096/6144/16384 for the winning PLE mode; S3: top two, 5 repeats, ABBA) — pre-registered winner rule, 64K primary / 16K guardrail / spread gate / `needs more data` | `:52`, `:278`, `:107`, `:64`, `:211`, `:231`, `:139` | **in (R8), restored definition** |
 | X2 | drafter/spec: off vs MTP vs DFlash2 | `:228`, `:231` | in (R7 pairs) |
 | X3 | concurrency shape: `--max-running 1` vs `2` | `:211` | in (R7 pairs) |
-| X4 | PLE IO: `direct` vs `ram` | `:52-53` | **in** (R10 minimal path) |
+| X4 | PLE IO: `direct` vs `ram` | `:52-53` | **in** (R10 minimal path, after X1 S1) |
 | X5 | kernel profile gate (P1/P2 priorities) | ncu = external tool, **UNVERIFIED by agent** | in as a gate only: owner runs `ncu`, agent never sees GPU data |
 | X6 | KV format: `int8` vs `nvfp4` at long context | `:64` | in (R7 pairs) |
-| X7 | prefill chunk ladder `auto:N` | `:278-280` | **in — A5 confirmed the batch mechanism exists (`cache_fill.cpp:184-238`) and the parser line** |
-| X8 | `--prefill-cpu-share` ladder | `:371-372` | **in — A5 mechanism + parser confirmed** |
-| X9 | `--pool-workers` / `--pool-affinity p-cores` | `:382`, `:384` | **in — A5 mechanism + parser confirmed; value `p-cores` per parser (BASELINE's `pcores` = [OWNER CONFIRM] stale)** |
+| X7 | prefill chunk ladder `auto:N` | `:278-280` | in — A5 grade B (code path `cache_fill.cpp:184-238` found, not runtime-tested) + parser line |
+| X8 | `--prefill-cpu-share` ladder | `:371-372` | in — A5 grade B (code path + parser) |
+| X9 | `--pool-workers` / `--pool-affinity p-cores` | `:382`, `:384` | in — A5 grade B (code path + parser); value `p-cores` per parser (BASELINE's `pcores` = [OWNER CONFIRM] stale) |
+| **X10** | **resident-experts ladder — SEPARATE from X1, never a substitute for it** | `:395` | in (own R7-paired card in the template) |
 
 Not in the runbook: any pack rebuild (`--ple-q` is pack-time, `convert.py:656` —
 quant changes are out of scope), LoRA (OUT OF SCOPE), anything A5 listed as already

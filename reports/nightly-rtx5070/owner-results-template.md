@@ -124,12 +124,14 @@ Registered on: ____:____ (date/time, before stage S1) — signature: ______
 | Stage | Fixed design (flags + parser lines) | Cells / repeats | Decision rule (from runbook R8) | Result |
 |---|---|---|---|---|
 | S1 | `--ple-io direct\|ram` `:52` × `--prefill auto\|8192` `:278` × context 16K/64K `:107`, rest preset defaults (`:231 :64 :211 :139`) | 8 cells × 3 repeats = 24 runs | record all; no selection | |
-| S2 | winning PLE mode from S1; `--prefill` 4096 / 6144 / 16384 `:278` | 3 cells × 3 repeats | same winner rule | |
-| S3 | top two configs from S1+S2 | 5 measured repeats each, order `A B B A A B B A A B` (ABBA) | winner rule below | |
+| S2 | winning PLE mode from S1; `--prefill` 4096 / 6144 / 16384 `:278`; **both context sizes: 16K AND 64K** | 3 prefills × 2 contexts = 6 cells × 3 repeats = 18 runs | same winner rule | |
+| S3 | top two configs from S1+S2 (ranked by 64K median); **each config measured at BOTH context sizes: 16K AND 64K** | 5 measured repeats per config per context, ABBA order `A B B A A B B A A B` within each context block | winner rule below | |
 
 Winner rule (pre-registered): primary = **64K prefill throughput** (median);
-guardrail = **16K** (winner's 16K median not below the best 16K median by more than
-that cell's spread); spread gate = `median(win) − median(runner-up)` at 64K must
+guardrail = **16K** — evaluated per finalist from its own five S3 16K repeats:
+winner's 16K median must not fall below the **best 16K median across all measured
+X1 cells (S1+S2+S3)** by more than that best 16K cell's own spread (max−min);
+spread gate = `median(win) − median(runner-up)` at 64K must
 exceed `max(spread_win, spread_runner_up)`; otherwise report **`needs more data`** —
 never pick arbitrarily.
 

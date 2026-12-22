@@ -176,13 +176,18 @@ below are FIXED; no post-hoc edits — a change = a new dated card.
 | Stage | Design | Decision rule (pre-registered) |
 |---|---|---|
 | **S1** | the 8 cells above, **3 repeats each**; everything else at preset defaults (`--drafter dflash2` `:231`, `--kv int8` `:64`, `--max-running 1` `:211`, `--seed` fixed `:139`) | record all 24 runs; no selection yet |
-| **S2** | for the **winning PLE mode** from S1: `--prefill` **4096 / 6144 / 16384** (`:278`), 3 repeats each, same context/protocol | same winner rule as below, applied to these cells |
-| **S3** | the **top two configurations** overall, **5 measured repeats** each, **ABBA interleaving**: run order `A B B A A B B A A B` (exactly 5 repeats per config) | winner by the pre-registered rule below |
+| **S2** | for the **winning PLE mode** from S1: `--prefill` **4096 / 6144 / 16384** (`:278`), **measured at BOTH context sizes — 16K and 64K** — 3 repeats each (6 cells, 18 runs), same protocol | same winner rule as below, applied to these cells |
+| **S3** | the **top two configurations** (ranked by their 64K median from S1+S2), **each measured at BOTH context sizes — 16K and 64K** — **5 measured repeats** per context, **ABBA interleaving** within each context block: run order `A B B A A B B A A B` (exactly 5 repeats per config per context) | winner by the pre-registered rule below |
 
 **Winner rule (pre-registered):**
 - **primary selection metric = 64K prefill throughput** (median of the repeats);
 - **16K prefill throughput is a guardrail**: the candidate's 16K median must not fall
-  below the best 16K median by more than that best cell's own spread (max−min);
+  below the best 16K median by more than that best cell's own spread (max−min).
+  **How it is evaluated:** each S3 finalist's 16K median comes from its own five S3
+  16K repeats; the **best 16K median** is the highest 16K prefill-throughput median
+  across ALL measured X1 cells (S1 + S2 + S3), and the spread used is that best
+  16K cell's own max−min of its repeats — evaluated per metric, at 16K only, and it
+  can only disqualify, never promote;
 - **spread gate:** `median(winner) − median(runner-up)` at 64K must exceed
   `max(spread_winner, spread_runner_up)` (spread = max−min of that config's repeats);
 - if no configuration clears all of the above → report **`needs more data`** —
@@ -220,7 +225,7 @@ where a value is still `[OWNER CONFIRM]`.
 
 ---
 
-## Experiment index (X1–X9)
+## Experiment index (X1–X10)
 
 | X | Question | Parser citations | Status in this runbook |
 |---|---|---|---|

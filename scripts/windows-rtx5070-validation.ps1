@@ -1,49 +1,61 @@
 <#
 windows-rtx5070-validation.ps1 - read-only inventory (Check), fixed-duration telemetry
-(Sample), benchmark guards (Benchmark -Preflight / -Run) for the RTX 5070 host.
+(Sample), and the benchmark path (Benchmark -Preflight / -Run) for the RTX 5070 host.
 PowerShell 7.
 
-Safety rules (mission Part A):
+Execution model (corrective fix pass): B1-B7 are STANDALONE `basalt-bench.exe`
+runs launched by `scripts/bench-5070.bat` (BASELINE.md section 2 points at that
+bat; the bat invokes %BENCH% directly). There is NO HTTP server in this path and
+no server PID is checked or required: the owner stops their own port-8085 server
+MANUALLY before benchmarking (this script never stops anything), and only one
+inference process runs at a time.
+
+Safety rules:
   - ALL modes are read-only: no installs, no writes to Windows settings, registry,
     PATH, env vars, pagefile or affinity; the ONLY writes are log/CSV files under
     -LogDir (which must be OUTSIDE the repo tree);
-  - never starts or stops a server, never stops or kills ANY process - including the
-    owner's server on port 8085 (if it is still listening, -Preflight refuses and the
-    OWNER stops it personally);
-  - test servers use -TestPort, never 8085; -Preflight/-Run refuse 8085 outright;
+  - never starts or stops a server, never stops or kills ANY process - if port
+    8085 is still listening, -Preflight/-Run refuse and the OWNER stops it
+    personally;
+  - benchmark outputs are redirected with BENCH_OUT_ROOT=<LOG_DIR> (verified:
+    bench-5070.bat OUTDIR line and bench-5070.sh line 73; default would be
+    bench-results\bench-5070\... INSIDE the repo, which is never used here);
   - no GPU clock locking, no power limits, no overclock, no HAGS/power-plan changes;
   - no parallel GPU workloads are started here; Sample's loop calls nvidia-smi once
     per interval and every call exits by itself (no background process to stop);
+  - Check and Sample are NEVER gated on GPU idleness - they stay usable while the
+    GPU is busy. Only the benchmark path (-Preflight and -Run) applies the idle
+    gate, which fails closed when telemetry or the idle reference is unavailable;
   - every native command's exit code is printed immediately after it runs;
   - nvidia-smi field names, the -q output format, WDDM compute-process visibility and
     the HwSchMode registry value are UNVERIFIED by agent: fields are resolved at
     runtime against --help-query-gpu / --help-query-compute-apps (only fields the
     installed driver lists are used), -q is parsed as XML with a text fallback, and
-    anything missing is recorded UNAVAILABLE - NEVER read as "GPU is free".
+    anything missing is recorded UNAVAILABLE - NEVER read as "GPU is free" and
+    NEVER used as proof of idleness (the WDDM process list is not an idle proof).
 
 Modes (exactly one; none given = Check):
   pwsh -File scripts/windows-rtx5070-validation.ps1 -LogDir <LOG_DIR>
   pwsh -File scripts/windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Sample -SampleSeconds 30
   pwsh -File scripts/windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Preflight `
-       -IdleReferenceFile <path> -VramThresholdMiB <n> -TestPort <TEST_PORT>
+       -IdleReferenceFile <sample.csv> -IdleUtilTolerancePct <pct> -IdleVramToleranceMiB <n>
   pwsh -File scripts/windows-rtx5070-validation.ps1 -LogDir <LOG_DIR> -Run `
-       -ServerPid <pid> -TestPort <TEST_PORT> [-PackPath <path>]
+       -IdleReferenceFile <sample.csv> -IdleUtilTolerancePct <pct> -IdleVramToleranceMiB <n> [-PackPath <path>]
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$LogDir,                       # <LOG_DIR> - must live OUTSIDE the repo tree
-    [switch]$Check,                        # default mode: read-only inventory (R4)
-    [switch]$Sample,                       # fixed-duration telemetry -> CSV + min/median/max
+    [switch]$Check,                        # default mode: read-only inventory (R4); usable while GPU busy
+    [switch]$Sample,                       # fixed-duration telemetry -> CSV + min/median/max; usable while GPU busy
     [int]$SampleSeconds = 30,
     [double]$IntervalSeconds = 1.0,
     [string]$OutFile,                      # optional CSV path (defaults into -LogDir)
-    [switch]$Preflight,                    # BEFORE the owner starts the test server
-    [string]$IdleReferenceFile,            # required with -Preflight: an earlier Sample CSV
-    [int]$VramThresholdMiB,                # required with -Preflight: chosen BY THE OWNER from that reference
-    [switch]$Run,                          # AFTER the owner started the test server
-    [int]$ServerPid,                       # required with -Run: the owner's server PID
-    [int]$TestPort,                        # required with -Preflight/-Run; never 8085
+    [switch]$Preflight,                    # idle gate BEFORE benchmarking (no server involved)
+    [string]$IdleReferenceFile,            # required for -Preflight and -Run: an earlier Sample CSV
+    [double]$IdleUtilTolerancePct = -1,    # required (>=0): owner-configured, current util <= ref median + this
+    [int]$IdleVramToleranceMiB = -1,       # required (>=0): owner-configured, current VRAM <= ref median + this
+    [switch]$Run,                          # executes ONLY the BASELINE.md procedure (bench-5070.bat, standalone)
     [string]$CudaDir,                      # <CUDA_DIR> for nvcc (Check)
     [string]$PackPath                      # optional PACK= override for bench-5070.bat (-Run only)
 )
@@ -71,7 +83,7 @@ Write-Host "mode   : $Mode"
 Write-Host "repo   : $repoFull"
 Write-Host "logdir : $logFull"
 
-# ---- port guards (Preflight / Run only) -----------------------------------
+# ---- benchmark idle gate (Preflight / Run only; fail closed) ---------------
 function Test-PortListener {
     param([int]$Port)
     try {
@@ -84,13 +96,86 @@ function Test-PortListener {
         return @{ Known = $false; Conns = @(); Error = $_.Exception.Message }
     }
 }
-if ($Mode -in @("Preflight", "Run")) {
-    if ($TestPort -lt 1 -or $TestPort -gt 65535) {
-        Write-Host "REFUSE: -TestPort is required and must be 1..65535 for -${Mode}."; exit 2
+
+function Get-IdleReferenceMedians {
+    # Parse the earlier Sample CSV -> medians, or $null on ANY problem (caller refuses).
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+    try { $rows = @(Import-Csv -LiteralPath $Path) } catch { return $null }
+    if ($rows.Count -eq 0) { return $null }
+    $props = @($rows[0].PSObject.Properties.Name)
+    $utilCol = $props | Where-Object { $_ -like "*UtilPct*" } | Select-Object -First 1
+    $vramCol = $props | Where-Object { $_ -like "*UsedVRAM*" } | Select-Object -First 1
+    if (-not $utilCol -or -not $vramCol) { return $null }
+    $utils = @(); $vrams = @()
+    foreach ($r in $rows) {
+        $d = 0.0
+        if ([double]::TryParse($r.$utilCol, [ref]$d)) { $utils += $d }
+        $d = 0.0
+        if ([double]::TryParse($r.$vramCol, [ref]$d)) { $vrams += $d }
     }
-    if ($TestPort -eq 8085) {
-        Write-Host "REFUSE: -TestPort must never be 8085 (the owner's server port)."; exit 2
+    if ($utils.Count -eq 0 -or $vrams.Count -eq 0) { return $null }   # fail closed: no usable telemetry in the reference
+    $us = $utils | Sort-Object; $vs = $vrams | Sort-Object
+    return @{
+        Util = $us[[int][math]::Floor(($us.Count - 1) / 2)]
+        Vram = $vs[[int][math]::Floor(($vs.Count - 1) / 2)]
+        Rows = $rows.Count
     }
+}
+
+function Assert-BenchmarkIdle {
+    # The only idle gate in this script. Returns0 (pass) or a refusal exit code.
+    # Idleness = current util/VRAM vs the recorded idle reference + owner tolerances.
+    # The WDDM compute-process list is NEVER consulted as proof of idleness.
+    # Fail closed on: unknown8085 probe,8085 still listening, missing/unparseable
+    # idle reference, unavailable nvidia-smi telemetry, missing thresholds.
+    if ($IdleUtilTolerancePct -lt 0 -or $IdleVramToleranceMiB -lt 0) {
+        Write-Host "REFUSE: -IdleUtilTolerancePct and -IdleVramToleranceMiB are required (owner-configured, >= 0). Fail closed."
+        return 2
+    }
+    $p8085 = Test-PortListener -Port 8085
+    if (-not $p8085.Known) {
+        Write-Host "REFUSE: could not probe port 8085 (Get-NetTCPConnection failed). Fail closed."
+        return 3
+    }
+    if ($p8085.Conns.Count -gt 0) {
+        Write-Host "REFUSE: port 8085 still has a listener. Stop that server YOURSELF in its own window - this script never stops processes. Two inference processes must never run together."
+        return 3
+    }
+    $ref = Get-IdleReferenceMedians -Path $IdleReferenceFile
+    if ($null -eq $ref) {
+        Write-Host "REFUSE: idle reference unavailable or unparseable ($IdleReferenceFile). Fail closed - run -Sample first."
+        return 4
+    }
+    Resolve-SmiFields
+    $g = Get-GpuSample
+    Write-Host ("[nvidia-smi --query-gpu] exit={0}" -f $g.Code)
+    $utilRaw = if ($g.Values -and $g.Values.Contains("utilization.gpu")) { $g.Values["utilization.gpu"] } else { "UNAVAILABLE" }
+    $vramRaw = if ($g.Values -and $g.Values.Contains("memory.used")) { $g.Values["memory.used"] } else { "UNAVAILABLE" }
+    $util = 0.0; $vram = 0.0
+    if ($utilRaw -eq "UNAVAILABLE" -or -not [double]::TryParse($utilRaw, [ref]$util)) {
+        Write-Host "REFUSE: GPU utilization telemetry unavailable. Fail closed (a missing field is never read as idle)."
+        return 4
+    }
+    if ($vramRaw -eq "UNAVAILABLE" -or -not [double]::TryParse($vramRaw, [ref]$vram)) {
+        Write-Host "REFUSE: used-VRAM telemetry unavailable. Fail closed (a missing field is never read as idle)."
+        return 4
+    }
+    $utilLimit = $ref.Util + $IdleUtilTolerancePct
+    $vramLimit = $ref.Vram + $IdleVramToleranceMiB
+    Write-Host ("[idle-gate] reference ({1} rows): util median={0}%, vram median={2} MiB" -f $ref.Util, $ref.Rows, $ref.Vram)
+    Write-Host ("[idle-gate] limits: util <= {0}% (ref + {1}), vram <= {2} MiB (ref + {3})" -f $utilLimit, $IdleUtilTolerancePct, $vramLimit, $IdleVramToleranceMiB)
+    Write-Host ("[idle-gate] current: util={0}%, vram={1} MiB" -f $util, $vram)
+    if ($util -gt $utilLimit) {
+        Write-Host "REFUSE: GPU utilization is above the idle reference + tolerance (something is using the GPU)."
+        return 4
+    }
+    if ($vram -gt $vramLimit) {
+        Write-Host "REFUSE: used VRAM is above the idle reference + tolerance (something holds memory)."
+        return 4
+    }
+    Write-Host "[idle-gate] PASS - GPU is within the recorded idle envelope."
+    return 0
 }
 
 # ---- nvidia-smi runtime resolution (all field names UNVERIFIED by agent) ---
@@ -317,6 +402,9 @@ if ($Mode -eq "Sample") {
     Resolve-SmiFields
     $csv = if ($OutFile) { [IO.Path]::GetFullPath($OutFile) } else {
         Join-Path $logFull ("sample-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".csv") }
+    if ($csv.StartsWith($repoFull, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "REFUSE: -OutFile must be outside the repo tree ($repoFull); got $csv"; exit 2
+    }
     $csvDir = Split-Path -Parent $csv
     if ($csvDir -and -not (Test-Path $csvDir)) { New-Item -ItemType Directory -Force -Path $csvDir | Out-Null }
     $cols = "Timestamp,UtilPct,UsedVRAM_MiB,SMClock_MHz,MemClock_MHz,Temp_C,Power_W,PCIeGenCur,PCIeGenMax,PCIeWidthCur,PCIeWidthMax,ThrottleReasons,ComputeApps"
@@ -381,81 +469,25 @@ if ($Mode -eq "Sample") {
 }
 
 if ($Mode -eq "Preflight") {
-    if (-not $IdleReferenceFile) { Write-Host "REFUSE: -Preflight requires -IdleReferenceFile (an earlier -Sample CSV, supplied by the owner)."; exit 2 }
-    if (-not $VramThresholdMiB -or $VramThresholdMiB -le 0) { Write-Host "REFUSE: -Preflight requires -VramThresholdMiB (> 0), chosen by the owner from the idle reference."; exit 2 }
-    if (-not (Test-Path $IdleReferenceFile)) { Write-Host "REFUSE: -IdleReferenceFile not found: $IdleReferenceFile"; exit 2 }
+    # No server, no PID, no test port: the benchmark path is standalone basalt-bench.
+    if (-not $IdleReferenceFile) { Write-Host "REFUSE: -Preflight requires -IdleReferenceFile (an earlier -Sample CSV)."; exit 2 }
     Write-Host "[idle-reference] $IdleReferenceFile"
-    try {
-        $idle = Import-Csv -LiteralPath $IdleReferenceFile
-        $col = $idle[0].PSObject.Properties.Name | Where-Object { $_ -like "*UsedVRAM*" } | Select-Object -First 1
-        if ($col) {
-            $nums = @($idle | ForEach-Object { $d = 0.0; if ([double]::TryParse($_.$col, [ref]$d)) { $d } })
-            if ($nums.Count -gt 0) {
-                $s = $nums | Sort-Object
-                Write-Host ("[idle-reference] UsedVRAM median from sample: {0} MiB over {1} rows" -f $s[[int][math]::Floor(($s.Count - 1) / 2)], $s.Count)
-            }
-        } else {
-            Write-Host "[idle-reference] no UsedVRAM column parsed - owner to confirm this is a Sample CSV (recorded, not refused)"
-        }
-    } catch {
-        Write-Host "[idle-reference] unreadable as CSV - recorded, not refused (owner-supplied file)"
-    }
-
-    $p8085 = Test-PortListener -Port 8085
-    if (-not $p8085.Known) { Write-Host "REFUSE: could not probe port 8085 (Get-NetTCPConnection failed) - resolve before preflight."; exit 3 }
-    if ($p8085.Conns.Count -gt 0) {
-        Write-Host "REFUSE: port 8085 still has a listener. Stop that server YOURSELF in its own window - this script never stops processes."
-        exit 3
-    }
-    $p = Test-PortListener -Port $TestPort
-    if (-not $p.Known) { Write-Host "REFUSE: could not probe -TestPort $TestPort (Get-NetTCPConnection failed)."; exit 3 }
-    if ($p.Conns.Count -gt 0) {
-        Write-Host "REFUSE: -TestPort $TestPort already has a listener. Preflight runs BEFORE the test server starts."
-        exit 3
-    }
-    Write-Host "[ports] 8085: no listener; ${TestPort}: no listener - OK for preflight"
-
-    Resolve-SmiFields
-    $g = Get-GpuSample
-    Write-Host ("[nvidia-smi --query-gpu] exit={0}" -f $g.Code)
-    $used = if ($g.Values -and $g.Values.Contains("memory.used")) { $g.Values["memory.used"] } else { "UNAVAILABLE" }
-    $usedNum = 0.0
-    if ($used -ne "UNAVAILABLE" -and [double]::TryParse($used, [ref]$usedNum)) {
-        Write-Host ("[vram] used={0} MiB threshold={1} MiB (owner-supplied)" -f $usedNum, $VramThresholdMiB)
-        if ($usedNum -gt $VramThresholdMiB) {
-            Write-Host "REFUSE: used VRAM is above the owner's threshold - resolve what holds it (do NOT kill anything; ask the owner)."
-            exit 4
-        }
-        Write-Host "[vram] within threshold - OK"
-    } else {
-        Write-Host "REFUSE: used VRAM is UNAVAILABLE - a missing field is never read as a free GPU."
-        exit 4
-    }
+    $code = Assert-BenchmarkIdle
+    if ($code -ne 0) { exit $code }
     Write-Host ""
-    Write-Host "Preflight PASSED. The owner may now start the test server on port $TestPort in a separate window."
+    Write-Host "Preflight PASSED. The owner may now run -Run (standalone basalt-bench via bench-5070.bat)."
+    Write-Host "Reminder: the owner's own port-8085 server must already be stopped manually before benchmarking."
     exit 0
 }
 
 if ($Mode -eq "Run") {
-    if (-not $ServerPid -or $ServerPid -le 0) { Write-Host "REFUSE: -Run requires -ServerPid (the owner's test-server process)."; exit 2 }
-    $p = Test-PortListener -Port $TestPort
-    if (-not $p.Known) { Write-Host "REFUSE: could not probe -TestPort $TestPort (Get-NetTCPConnection failed)."; exit 3 }
-    $mine = @($p.Conns | Where-Object { $_.OwningProcess -eq $ServerPid })
-    if ($mine.Count -eq 0) {
-        if ($p.Conns.Count -gt 0) {
-            $owner = ($p.Conns | ForEach-Object { $_.OwningProcess } | Sort-Object -Unique) -join ","
-            Write-Host "REFUSE: a listener on $TestPort exists but belongs to PID(s) $owner, not -ServerPid $ServerPid."
-        } else {
-            Write-Host "REFUSE: no listener on -TestPort $TestPort - the server is not up (start it in its own window first)."
-        }
-        exit 3
-    }
-    try {
-        $proc = Get-Process -Id $ServerPid -ErrorAction Stop
-        Write-Host ("[server] PID {0} name={1} start={2} (recorded)" -f $ServerPid, $proc.ProcessName, $proc.StartTime)
-    } catch {
-        Write-Host "REFUSE: cannot read the process for -ServerPid (get-process failed)."; exit 3
-    }
+    # Execution model: STANDALONE basalt-bench.exe through scripts/bench-5070.bat
+    # (the B1-B7 matrix in BASELINE.md section 2). No HTTP server, no -ServerPid,
+    # no listener ownership checks - the owner stops their 8085 server manually
+    # and the idle gate below guarantees no other GPU work is in flight.
+    if (-not $IdleReferenceFile) { Write-Host "REFUSE: -Run requires -IdleReferenceFile (an earlier -Sample CSV)."; exit 2 }
+    $code = Assert-BenchmarkIdle
+    if ($code -ne 0) { exit $code }
 
     # The benchmark procedure is ONLY the one docs/fork-5070/BASELINE.md names:
     # "Commands are in scripts/bench-5070.bat" - no procedure is invented here.
@@ -467,17 +499,26 @@ if ($Mode -eq "Run") {
     }
     $benchLog = Join-Path $logFull ("bench-run-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
     Write-Host "executing the BASELINE.md procedure: scripts\bench-5070.bat (log: $benchLog)"
+    # Everything the bench writes lands under <LOG_DIR>: bench-5070.bat builds
+    # OUTDIR as "%BENCH_OUT_ROOT%\\%STAMP%" (bench-5070.bat, unique-result-directory
+    # block; bench-5070.sh line 73 is the same mechanism) and without this the
+    # default is "bench-results\\bench-5070\\%STAMP%" INSIDE the repository,
+    # which is never allowed here.
+    $hadBenchOut = Test-Path Env:\BENCH_OUT_ROOT
+    $oldBenchOut = $env:BENCH_OUT_ROOT
     $hadPack = Test-Path Env:\PACK
     $oldPack = $env:PACK
     try {
+        $env:BENCH_OUT_ROOT = $logFull
         if ($PackPath) { $env:PACK = $PackPath }   # PACK= is documented by bench-5070.bat itself
         & $bench 2>&1 | Tee-Object -FilePath $benchLog
         $code = $LASTEXITCODE                      # read immediately, in the same command
     } finally {
+        if ($hadBenchOut) { $env:BENCH_OUT_ROOT = $oldBenchOut } else { [Environment]::SetEnvironmentVariable("BENCH_OUT_ROOT", $null, "Process") }
         if ($PackPath) {
             if ($hadPack) { $env:PACK = $oldPack } else { [Environment]::SetEnvironmentVariable("PACK", $null, "Process") }
         }
     }
-    Write-Host ("[bench-5070.bat] exit={0}" -f $code)
+    Write-Host ("[bench-5070.bat] exit={0} (outputs under {1})" -f $code, (Join-Path $logFull "<stamp>"))
     exit $code
 }

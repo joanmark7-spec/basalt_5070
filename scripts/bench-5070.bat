@@ -37,7 +37,20 @@ if not exist "%PRESET%" (
     echo ERROR: preset not found: %PRESET%
     exit /b 1
 )
-for /f "usebackq tokens=1-8 delims=|" %%A in (`powershell -NoProfile -Command "$j=(Get-Content -Raw '%PRESET%' ^| ForEach-Object { $_ -replace '(?m)^\s*//.*$','' }) ^| ConvertFrom-Json; $m=$j.models[0]; if (-not $m.model) { exit 1 }; @([IO.Path]::GetFullPath((Join-Path (Split-Path '%PRESET%') $m.model)), [string]$m.gpu, [string]$m.kv, [string]$m.'max-context', [string]$m.drafter, [string]$m.spec, [string]$m.'ple-io', [string]$m.'max-running') -join '|'"`) do (
+REM The 8 values are read by scripts\read-qwen4-preset.ps1 through powershell -File:
+REM no CMD metacharacters and no nested quoting - a failed parse prints the REAL
+REM reason on stderr (captured below) instead of a bare "could not read" line.
+set "PRESET_READER=%~dp0read-qwen4-preset.ps1"
+if not exist "%PRESET_READER%" (
+    echo ERROR: preset reader not found: %PRESET_READER%
+    exit /b 1
+)
+set "PRESET_OUT=%TEMP%\bench-5070-preset-%RANDOM%%RANDOM%.out"
+set "PRESET_ERR=%TEMP%\bench-5070-preset-%RANDOM%%RANDOM%.err"
+powershell -NoProfile -File "%PRESET_READER%" "%PRESET%" > "%PRESET_OUT%" 2> "%PRESET_ERR%"
+set "PRESET_RC=%ERRORLEVEL%"
+if not "%PRESET_RC%"=="0" goto :preset_read_failed
+for /f "usebackq tokens=1-8 delims=|" %%A in ("%PRESET_OUT%") do (
     set "P_MODEL=%%A"
     set "P_GPU=%%B"
     set "P_KV=%%C"
@@ -47,10 +60,9 @@ for /f "usebackq tokens=1-8 delims=|" %%A in (`powershell -NoProfile -Command "$
     set "P_PLE=%%G"
     set "P_MR=%%H"
 )
-if not defined P_MODEL (
-    echo ERROR: could not read the model path from %PRESET%
-    exit /b 1
-)
+del "%PRESET_OUT%" 2>nul
+if not defined P_MODEL goto :preset_read_failed
+del "%PRESET_ERR%" 2>nul
 if not defined P_GPU goto :preset_bad
 if not defined P_KV goto :preset_bad
 if not defined P_CTX goto :preset_bad
@@ -66,6 +78,22 @@ if defined PACK (
     set "MODEL_MODE=preset (%PRESET%)"
 )
 goto :got_model
+
+:preset_read_failed
+del "%PRESET_OUT%" 2>nul
+echo ERROR: preset parameter read failed for %PRESET% - powershell exit code %PRESET_RC%.
+if exist "%PRESET_ERR%" (
+    for %%S in ("%PRESET_ERR%") do if %%~zS GTR 0 (
+        echo Reason from the preset reader:
+        type "%PRESET_ERR%"
+    ) else (
+        echo        the preset reader printed no reason - stdout was empty or not 8 fields.
+    )
+    del "%PRESET_ERR%" 2>nul
+) else (
+    echo        no reason file was produced - powershell could not even start.
+)
+exit /b 1
 
 :preset_bad
 echo ERROR: preset did not yield all 8 values - model gpu kv max-context drafter spec ple-io max-running - from %PRESET%

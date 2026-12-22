@@ -87,12 +87,23 @@ if not exist "%MOCK_INFO%" (call :BAD "stub recorded argv") else (
     rem warm-up sections are labelled in the raw log (excluded from reported measurements)
     findstr /l /c:"[WARMUP 1/2 - not a measurement]" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nul && (call :OK "raw log labels warm-up sections") || (call :BAD "raw log labels warm-up sections")
     findstr /l /c:"[MEASURED 2/2 - reported result]" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nul && (call :OK "raw log labels measured sections") || (call :BAD "raw log labels measured sections")
-    rem all seven configurations execute in the original order (warm-up headers, sequential raw log)
+    rem all seven configurations execute in the original order. The warm-up headers
+    rem are read line-by-line from the single raw log (explicit path - immune to
+    rem findstr filename-prefix behaviour with globs).
+    set "RAWLOG="
+    for /d %%D in ("%BENCH_OUT_ROOT%\*") do set "RAWLOG=%%D\bench-raw.log"
     set "GOT_ORDER="
-    for /f "usebackq tokens=3 delims=[]" %%A in (`findstr /b /l /c:"=== [WARMUP 1/2" "%BENCH_OUT_ROOT%\*\bench-raw.log"`) do (
-        set "FIRSTW="
-        for %%W in (%%A) do if not defined FIRSTW set "FIRSTW=%%W"
-        set "GOT_ORDER=!GOT_ORDER! !FIRSTW!"
+    if defined RAWLOG if exist "!RAWLOG!" (
+        for /f "usebackq delims=" %%L in ("!RAWLOG!") do (
+            set "LINE=%%L"
+            if "!LINE:~0,15!"=="=== [WARMUP 1/2" (
+                for /f "tokens=3 delims=[]" %%A in ("!LINE!") do (
+                    set "FIRSTW="
+                    for %%W in (%%A) do if not defined FIRSTW set "FIRSTW=%%W"
+                    set "GOT_ORDER=!GOT_ORDER! !FIRSTW!"
+                )
+            )
+        )
     )
     if "!GOT_ORDER!"==" B1 B2 B3 B4 B5 B6 B6 B6 B6 B7" (call :OK "config order B1..B7 preserved") else (call :BAD "config order, got:!GOT_ORDER!")
 )
@@ -148,12 +159,17 @@ if defined OLD_OUT (set "BENCH_OUT_ROOT=%OLD_OUT%") else (set "BENCH_OUT_ROOT=")
 if defined OLD_MOCK (set "MOCK_INFO=%OLD_MOCK%") else (set "MOCK_INFO=")
 if defined OLD_EXIT (set "STUB_EXIT=%OLD_EXIT%") else (set "STUB_EXIT=")
 set "PACK="
-rd /s /q "%TMP%" 2>nul
 
 echo.
 echo test-bench-bat: !PASS! passed, !FAIL! failed
+if !FAIL! GTR 0 (
+    echo TEMP DIRECTORY KEPT for diagnostics: "!TMP!"
+    echo   it contains c1.log - c5.log, argv*.txt and the bench output tree.
+    popd
+    exit /b 1
+)
+rd /s /q "%TMP%" 2>nul
 popd
-if !FAIL! GTR 0 (exit /b 1)
 exit /b 0
 
 :OK

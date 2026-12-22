@@ -72,10 +72,10 @@ if not defined P_PLE goto :preset_bad
 if not defined P_MR goto :preset_bad
 if defined PACK (
     set "MODEL_PATH=%PACK%"
-    set "MODEL_MODE=PACK-override (path only; parameters from %PRESET%)"
+    set "MODEL_MODE=PACK-override - path only; parameters from %PRESET%"
 ) else (
     set "MODEL_PATH=%P_MODEL%"
-    set "MODEL_MODE=preset (%PRESET%)"
+    set "MODEL_MODE=preset - %PRESET%"
 )
 goto :got_model
 

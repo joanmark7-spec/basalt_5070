@@ -32,8 +32,11 @@ echo == case 1: missing model - exit 1, names the Swift file, no output tree ==
 set "PACK=%TMP%\no-such-model.basalt"
 set "MOCK_INFO=%TMP%\argv1.txt"
 set "STUB_EXIT=0"
-call "%CD%\scripts\bench-5070.bat" >"%TMP%\c1.log" 2>&1
+set "MODEL_PATH1=%PACK%"
+>"%TMP%\model-path-c1.txt" echo(!MODEL_PATH1!
+call "%CD%\scripts\bench-5070.bat" >"%TMP%\c1.log" 2>"%TMP%\c1.stderr.log"
 set "RC1=!ERRORLEVEL!"
+>"%TMP%\rc-c1.txt" echo(!RC1!
 if "!RC1!"=="1" (call :OK "exit 1") else (call :BAD "exit 1, got !RC1!")
 findstr /c:"Swift-Qwen4-35B-A3B-NVFP4" "%TMP%\c1.log" >nul && (call :OK "names Swift file") || (call :BAD "names Swift file")
 if exist "%BENCH_OUT_ROOT%" (call :BAD "no output tree on missing model") else (call :OK "no output tree on missing model")
@@ -43,8 +46,12 @@ echo == case 2: PACK with spaces - path as ONE argv token, warm-up then measured
 set "PACK=%PACKDIR%\Swift pack copy.basalt"
 set "MOCK_INFO=%TMP%\argv2.txt"
 set "STUB_EXIT=0"
-call "%CD%\scripts\bench-5070.bat" >"%TMP%\c2.log" 2>&1
+set "MODEL_PATH2=%PACK%"
+>"%TMP%\model-path-c2.txt" echo(!MODEL_PATH2!
+if not exist "!MODEL_PATH2!" (call :BAD "PACK fixture exists before C2") else (call :OK "PACK fixture exists before C2")
+call "%CD%\scripts\bench-5070.bat" >"%TMP%\c2.log" 2>"%TMP%\c2.stderr.log"
 set "RC2=!ERRORLEVEL!"
+>"%TMP%\rc-c2.txt" echo(!RC2!
 if "!RC2!"=="0" (call :OK "exit 0") else (call :BAD "exit 0, got !RC2!")
 if not exist "%MOCK_INFO%" (call :BAD "stub recorded argv") else (
     findstr /x /c:"ARGV %PACK%" "%MOCK_INFO%" >nul && (call :OK "model path is ONE argv token") || (call :BAD "model path is ONE argv token")
@@ -118,40 +125,72 @@ findstr /c:"Swift pack copy.basalt" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nu
 echo == case 3: engine failure (STUB_EXIT=3) - nonzero exit, all 20 attempted ==
 set "MOCK_INFO=%TMP%\argv3.txt"
 set "STUB_EXIT=3"
-call "%CD%\scripts\bench-5070.bat" >"%TMP%\c3.log" 2>&1
+set "MODEL_PATH3=%PACK%"
+>"%TMP%\model-path-c3.txt" echo(!MODEL_PATH3!
+if not exist "!MODEL_PATH3!" (call :BAD "PACK fixture exists before C3") else (call :OK "PACK fixture exists before C3")
+call "%CD%\scripts\bench-5070.bat" >"%TMP%\c3.log" 2>"%TMP%\c3.stderr.log"
 set "RC3=!ERRORLEVEL!"
+>"%TMP%\rc-c3.txt" echo(!RC3!
 if not "!RC3!"=="0" (call :OK "nonzero exit on engine failure") else (call :BAD "nonzero exit on engine failure, got 0")
 findstr /c:"DONE WITH FAILURES" "%TMP%\c3.log" >nul && (call :OK "prints failure summary") || (call :BAD "prints failure summary")
 set "NSTART=0"
 if exist "%MOCK_INFO%" for /f %%C in ('findstr /c:"ARGV_START" "%MOCK_INFO%" ^| find /c /v ""') do set "NSTART=%%C"
 if "!NSTART!"=="20" (call :OK "all 20 runs attempted despite failures") else (call :BAD "all 20 runs attempted, got !NSTART!")
 
-echo == case 4: missing engine - exit 1 with the build hint ==
-set "BENCH=%TMP%\no-such-engine.exe"
+echo == case 4: PACK override with spaces reaches the stub ==
+set "BENCH=%CD%\scripts\tests\stub-bench.bat"
 set "MOCK_INFO=%TMP%\argv4.txt"
 set "STUB_EXIT=0"
-call "%CD%\scripts\bench-5070.bat" "%PACK%" >"%TMP%\c4.log" 2>&1
+set "MODEL_PATH4=%PACK%"
+>"%TMP%\model-path-c4.txt" echo(!MODEL_PATH4!
+if not exist "!MODEL_PATH4!" (call :BAD "PACK fixture exists before C4") else (call :OK "PACK fixture exists before C4")
+call "%CD%\scripts\bench-5070.bat" >"%TMP%\c4.log" 2>"%TMP%\c4.stderr.log"
 set "RC4=!ERRORLEVEL!"
-if "!RC4!"=="1" (call :OK "exit 1") else (call :BAD "exit 1, got !RC4!")
-findstr /c:"build first" "%TMP%\c4.log" >nul && (call :OK "prints build hint") || (call :BAD "prints build hint")
+>"%TMP%\rc-c4.txt" echo(!RC4!
+if "!RC4!"=="0" (call :OK "exit 0") else (call :BAD "exit 0, got !RC4!")
+if not exist "%MOCK_INFO%" (call :BAD "C4 reached stub") else (
+    findstr /x /c:"ARGV %PACK%" "%MOCK_INFO%" >nul && (call :OK "C4 model path is ONE argv token") || (call :BAD "C4 model path is ONE argv token")
+)
 
-echo == case 5: preset mode reads the model path from qwen4-5070.json ==
-set "BENCH=%CD%\scripts\tests\stub-bench.bat"
+echo == case 5: hermetic preset mode uses an isolated temp preset and model ==
 set "PACK="
 set "MOCK_INFO=%TMP%\argv5.txt"
 set "STUB_EXIT=0"
-call "%CD%\scripts\bench-5070.bat" >"%TMP%\c5.log" 2>&1
+set "C5ROOT=%TMP%\preset-case"
+mkdir "%C5ROOT%\scripts" 2>nul
+mkdir "%C5ROOT%\presets" 2>nul
+mkdir "%C5ROOT%\models" 2>nul
+copy /y "%CD%\scripts\bench-5070.bat" "%C5ROOT%\scripts\bench-5070.bat" >nul
+copy /y "%CD%\scripts\read-qwen4-preset.ps1" "%C5ROOT%\scripts\read-qwen4-preset.ps1" >nul
+copy /y "%CD%\presets\qwen4-5070.json" "%C5ROOT%\presets\qwen4-5070.json" >nul
+>"%C5ROOT%\models\Swift-Qwen4-35B-A3B-NVFP4.basalt" echo(dummy model bytes for isolated preset check
+set "MODEL_PATH5=%C5ROOT%\models\Swift-Qwen4-35B-A3B-NVFP4.basalt"
+>"%TMP%\model-path-c5.txt" echo(!MODEL_PATH5!
+if not exist "!MODEL_PATH5!" (call :BAD "isolated C5 preset model fixture exists") else (call :OK "isolated C5 preset model fixture exists")
+call "%C5ROOT%\scripts\bench-5070.bat" >"%TMP%\c5.log" 2>"%TMP%\c5.stderr.log"
 set "RC5=!ERRORLEVEL!"
+>"%TMP%\rc-c5.txt" echo(!RC5!
 if "!RC5!"=="0" (call :OK "preset mode exit 0") else (call :BAD "preset mode exit 0, got !RC5!")
 findstr /c:"could not read the model path" "%TMP%\c5.log" >nul && (call :BAD "preset parsed by powershell") || (call :OK "preset parsed by powershell")
-findstr /c:"Swift-Qwen4-35B-A3B-NVFP4.basalt" "%TMP%\c5.log" >nul && (call :OK "model path printed from preset") || (call :BAD "model path printed from preset")
-rem preset-mode model file may not exist on this checkout - if missing, the run
-rem must fail with exit 1 naming it (identity still Swift), never fall back:
-if exist "%CD%\models\Swift-Qwen4-35B-A3B-NVFP4.basalt" (
-    if "!RC5!"=="0" (call :OK "with a present model, preset mode runs") else (call :BAD "with a present model, preset mode runs")
-) else (
-    if "!RC5!"=="1" (call :OK "without the model, preset mode exits 1 naming it") else (call :BAD "without the model, preset mode exits 1")
+findstr /c:"!MODEL_PATH5!" "%TMP%\c5.log" >nul && (call :OK "full isolated model path printed from preset") || (call :BAD "full isolated model path printed from preset")
+if not exist "%MOCK_INFO%" (call :BAD "preset mode reaches stub") else (
+    findstr /x /c:"ARGV --config" "%MOCK_INFO%" >nul && (call :OK "preset mode uses preset config at stub") || (call :BAD "preset mode uses preset config at stub")
 )
+
+echo == case 6: valid model, missing engine - engine check precedes benchmark ==
+set "PACK=%PACKDIR%\Swift pack copy.basalt"
+set "BENCH=%TMP%\no-such-engine.exe"
+set "MOCK_INFO=%TMP%\argv6.txt"
+set "MODEL_PATH6=%PACK%"
+>"%TMP%\model-path-c6.txt" echo(!MODEL_PATH6!
+if not exist "!MODEL_PATH6!" (call :BAD "PACK fixture exists before C6") else (call :OK "PACK fixture exists before C6")
+call "%CD%\scripts\bench-5070.bat" >"%TMP%\c6.log" 2>"%TMP%\c6.stderr.log"
+set "RC6=!ERRORLEVEL!"
+>"%TMP%\rc-c6.txt" echo(!RC6!
+if "!RC6!"=="1" (call :OK "missing engine exits 1 after model check") else (call :BAD "missing engine exits 1, got !RC6!")
+findstr /c:"build first" "%TMP%\c6.log" >nul && (call :OK "missing engine prints build hint") || (call :BAD "missing engine prints build hint")
+findstr /c:"model not found" "%TMP%\c6.log" >nul && (call :BAD "model check passed before missing-engine check") || (call :OK "model check passed before missing-engine check")
+if exist "%MOCK_INFO%" (call :BAD "engine check precedes benchmark invocation") else (call :OK "engine check precedes benchmark invocation")
 
 rem ---- restore environment --------------------------------------------------
 if defined OLD_BENCH (set "BENCH=%OLD_BENCH%") else (set "BENCH=")
@@ -164,7 +203,8 @@ echo.
 echo test-bench-bat: !PASS! passed, !FAIL! failed
 if !FAIL! GTR 0 (
     echo TEMP DIRECTORY KEPT for diagnostics: "!TMP!"
-    echo   it contains c1.log - c5.log, argv*.txt and the bench output tree.
+    echo   it contains per-case stdout c1.log-c6.log, stderr logs, rc/model-path records,
+    echo   argv*.txt, the isolated C5 preset/model, and the complete bench output tree.
     popd
     exit /b 1
 )

@@ -485,8 +485,12 @@ class Served(unittest.TestCase):
     def test_non_streaming_truncated_tool_call_does_not_leak(self):
         # cut off mid-call: non-streaming OpenAI and Anthropic must not return executable tool calls
         self.svc.answer_room = 0     # no thinking budget: MockEngine replays from token 0 on a second pass
-        reply = f"why{T.think_end}Looking it up." + calls(call("get_weather", city="Oslo", days="2"))
-        cut = len(self.svc.tok.encode(reply[:reply.index("lo")], parse_special=True))
+        # pad the engine's script past the 2048-token floor the Anthropic layer lifts small caps to
+        reply = f"why{T.think_end}" + "p" * 2100 + "Looking it up." + calls(call("get_weather", city="Oslo", days="2"))
+        tok = self.engine.reply.tok
+        self.engine.reply.scripts = [tok.encode(reply, parse_special=True) + self.engine.reply.scripts[0][-1:]]
+        self.engine.reply.script = self.engine.reply.scripts[0]
+        cut = len(tok.encode(reply[:reply.index("lo")], parse_special=True))
         r = self.chat(max_tokens=cut)
         self.assertEqual(r["choices"][0]["finish_reason"], "length")
         self.assertNotIn("tool_calls", r["choices"][0]["message"])

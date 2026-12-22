@@ -13,7 +13,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.frontend import ChatTemplate
 from serve.config import settings_view
-from serve.docs_api import LOW, SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
+from serve.docs_api import LOW, SEARCH_SKIP, SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
 from serve.tests.test_server import CTX, RecordingEngine
@@ -30,7 +30,7 @@ def _reference_search(base: Path, query: str) -> list[dict]:
     sections = []
     for p in sorted(base.rglob("*.md")):
         rel_parts = p.relative_to(base).parts
-        if rel_parts[0] in SKIP and len(rel_parts) > 1 or not p.is_file():
+        if rel_parts[0] in SEARCH_SKIP and len(rel_parts) > 1 or not p.is_file():
             continue
         rel = p.relative_to(base).as_posix()
         title = p.stem

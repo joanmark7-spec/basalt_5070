@@ -39,7 +39,7 @@ findstr /c:"Swift-Qwen4-35B-A3B-NVFP4" "%TMP%\c1.log" >nul && (call :OK "names S
 if exist "%BENCH_OUT_ROOT%" (call :BAD "no output tree on missing model") else (call :OK "no output tree on missing model")
 if exist "%MOCK_INFO%" (call :BAD "engine never invoked on missing model") else (call :OK "engine never invoked on missing model")
 
-echo == case 2: PACK with spaces - one invocation, path as ONE argv token ==
+echo == case 2: PACK with spaces - path as ONE argv token, warm-up then measured ==
 set "PACK=%PACKDIR%\Swift pack copy.basalt"
 set "MOCK_INFO=%TMP%\argv2.txt"
 set "STUB_EXIT=0"
@@ -53,11 +53,59 @@ if not exist "%MOCK_INFO%" (call :BAD "stub recorded argv") else (
     findstr /x /c:"ARGV --max-context" "%MOCK_INFO%" >nul && findstr /x /c:"ARGV 131072" "%MOCK_INFO%" >nul && (call :OK "PACK keeps preset max-context") || (call :BAD "PACK keeps preset max-context")
     findstr /x /c:"ARGV --gpu" "%MOCK_INFO%" >nul && (call :OK "PACK keeps preset gpu") || (call :BAD "PACK keeps preset gpu")
     findstr /x /c:"ARGV --max-running" "%MOCK_INFO%" >nul && (call :OK "PACK keeps preset max-running") || (call :BAD "PACK keeps preset max-running")
-    rem exactly one ARGV_START: one engine invocation (the matrix runs share one log tree;
-    rem the stub is invoked once per run - count them)
+    rem BASELINE.md section 2: every configuration runs TWICE - execution 1 warm-up,
+    rem execution 2 measured - so 10 matrix configurations = 20 engine invocations
+    rem (the stub is invoked once per execution - count them)
     set "NSTART=0"
     for /f %%C in ('findstr /c:"ARGV_START" "%MOCK_INFO%" ^| find /c /v ""') do set "NSTART=%%C"
-    if "!NSTART!"=="10" (call :OK "10 engine invocations (B1-B7 matrix)") else (call :BAD "10 engine invocations, got !NSTART!")
+    if "!NSTART!"=="20" (call :OK "20 engine invocations (10 configs x warmup+measured)") else (call :BAD "20 engine invocations, got !NSTART!")
+    rem warm-up excluded / measured retained: 10 labelled --logs dirs per phase
+    set "NW=0"
+    for /f %%C in ('findstr /l /c:"\logs\warmup\" "%MOCK_INFO%" ^| find /c /v ""') do set "NW=%%C"
+    if "!NW!"=="10" (call :OK "10 warm-up --logs dirs") else (call :BAD "10 warm-up --logs dirs, got !NW!")
+    set "NM=0"
+    for /f %%C in ('findstr /l /c:"\logs\measured\" "%MOCK_INFO%" ^| find /c /v ""') do set "NM=%%C"
+    if "!NM!"=="10" (call :OK "10 measured --logs dirs") else (call :BAD "10 measured --logs dirs, got !NM!")
+    rem first execution must be warm-up, last must be measured (per config: warm-up then measured)
+    set "FIRSTLOG="
+    set "LASTLOG="
+    for /f "usebackq delims=" %%L in (`findstr /l /c:"\logs\" "%MOCK_INFO%"`) do (
+        if not defined FIRSTLOG set "FIRSTLOG=%%L"
+        set "LASTLOG=%%L"
+    )
+    if defined FIRSTLOG (
+        if not "!FIRSTLOG:\warmup\=!"=="!FIRSTLOG!" (call :OK "first execution is warm-up") else (call :BAD "first execution is warm-up: !FIRSTLOG!")
+    ) else (call :BAD "first execution is warm-up (no --logs line)")
+    if defined LASTLOG (
+        if not "!LASTLOG:\measured\=!"=="!LASTLOG!" (call :OK "last execution is measured") else (call :BAD "last execution is measured: !LASTLOG!")
+    ) else (call :BAD "last execution is measured (no --logs line)")
+    rem labelled output directories on disk (per config, under the unique OUTDIR)
+    if exist "%BENCH_OUT_ROOT%\*\logs\warmup\B1_dflash2_kv-int8_direct" (call :OK "warm-up dir for B1") else (call :BAD "warm-up dir for B1")
+    if exist "%BENCH_OUT_ROOT%\*\logs\measured\B1_dflash2_kv-int8_direct" (call :OK "measured dir for B1") else (call :BAD "measured dir for B1")
+    if exist "%BENCH_OUT_ROOT%\*\logs\warmup\B6_pool-workers_13" (call :OK "warm-up dir for B6/13") else (call :BAD "warm-up dir for B6/13")
+    if exist "%BENCH_OUT_ROOT%\*\logs\measured\B7_pool-affinity_p-cores" (call :OK "measured dir for B7") else (call :BAD "measured dir for B7")
+    rem warm-up sections are labelled in the raw log (excluded from reported measurements)
+    findstr /l /c:"[WARMUP 1/2 - not a measurement]" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nul && (call :OK "raw log labels warm-up sections") || (call :BAD "raw log labels warm-up sections")
+    findstr /l /c:"[MEASURED 2/2 - reported result]" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nul && (call :OK "raw log labels measured sections") || (call :BAD "raw log labels measured sections")
+    rem all seven configurations execute in the original order. The warm-up headers
+    rem are read line-by-line from the single raw log (explicit path - immune to
+    rem findstr filename-prefix behaviour with globs).
+    set "RAWLOG="
+    for /d %%D in ("%BENCH_OUT_ROOT%\*") do set "RAWLOG=%%D\bench-raw.log"
+    set "GOT_ORDER="
+    if defined RAWLOG if exist "!RAWLOG!" (
+        for /f "usebackq delims=" %%L in ("!RAWLOG!") do (
+            set "LINE=%%L"
+            if "!LINE:~0,15!"=="=== [WARMUP 1/2" (
+                for /f "tokens=3 delims=[]" %%A in ("!LINE!") do (
+                    set "FIRSTW="
+                    for %%W in (%%A) do if not defined FIRSTW set "FIRSTW=%%W"
+                    set "GOT_ORDER=!GOT_ORDER! !FIRSTW!"
+                )
+            )
+        )
+    )
+    if "!GOT_ORDER!"==" B1 B2 B3 B4 B5 B6 B6 B6 B6 B7" (call :OK "config order B1..B7 preserved") else (call :BAD "config order, got:!GOT_ORDER!")
 )
 rem label tokens must never reach the engine (%* label-leak regression)
 findstr /i /c:"LABEL" /c:":run" "%MOCK_INFO%" >nul && (call :BAD "no label leaked") || (call :OK "no label leaked")
@@ -67,7 +115,7 @@ findstr /x /c:"pcores" "%MOCK_INFO%" >nul && (call :BAD "invalid pcores absent")
 rem the raw log records the selected model
 findstr /c:"Swift pack copy.basalt" "%BENCH_OUT_ROOT%\*\bench-raw.log" >nul 2>nul && (call :OK "raw log records model") || (call :BAD "raw log records model")
 
-echo == case 3: engine failure (STUB_EXIT=3) - nonzero exit, all 10 attempted ==
+echo == case 3: engine failure (STUB_EXIT=3) - nonzero exit, all 20 attempted ==
 set "MOCK_INFO=%TMP%\argv3.txt"
 set "STUB_EXIT=3"
 call "%CD%\scripts\bench-5070.bat" >"%TMP%\c3.log" 2>&1
@@ -76,7 +124,7 @@ if not "!RC3!"=="0" (call :OK "nonzero exit on engine failure") else (call :BAD 
 findstr /c:"DONE WITH FAILURES" "%TMP%\c3.log" >nul && (call :OK "prints failure summary") || (call :BAD "prints failure summary")
 set "NSTART=0"
 if exist "%MOCK_INFO%" for /f %%C in ('findstr /c:"ARGV_START" "%MOCK_INFO%" ^| find /c /v ""') do set "NSTART=%%C"
-if "!NSTART!"=="10" (call :OK "all 10 runs attempted despite failures") else (call :BAD "all 10 runs attempted, got !NSTART!")
+if "!NSTART!"=="20" (call :OK "all 20 runs attempted despite failures") else (call :BAD "all 20 runs attempted, got !NSTART!")
 
 echo == case 4: missing engine - exit 1 with the build hint ==
 set "BENCH=%TMP%\no-such-engine.exe"
@@ -111,12 +159,17 @@ if defined OLD_OUT (set "BENCH_OUT_ROOT=%OLD_OUT%") else (set "BENCH_OUT_ROOT=")
 if defined OLD_MOCK (set "MOCK_INFO=%OLD_MOCK%") else (set "MOCK_INFO=")
 if defined OLD_EXIT (set "STUB_EXIT=%OLD_EXIT%") else (set "STUB_EXIT=")
 set "PACK="
-rd /s /q "%TMP%" 2>nul
 
 echo.
 echo test-bench-bat: !PASS! passed, !FAIL! failed
+if !FAIL! GTR 0 (
+    echo TEMP DIRECTORY KEPT for diagnostics: "!TMP!"
+    echo   it contains c1.log - c5.log, argv*.txt and the bench output tree.
+    popd
+    exit /b 1
+)
+rd /s /q "%TMP%" 2>nul
 popd
-if !FAIL! GTR 0 (exit /b 1)
 exit /b 0
 
 :OK

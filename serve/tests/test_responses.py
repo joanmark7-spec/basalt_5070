@@ -525,11 +525,16 @@ class OverHttp(Server):
         self.assertEqual(self.tok.decode(self.engine.last_prompt).count("Read it."), 1)
 
     def test_max_output_tokens_ends_incomplete(self):
-        code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5})
+        # the floor lifts a cap below 2048, so the script must outlast 2048 tokens now
+        self.engine.scripts = [self.tok.encode("Hello. " * 400)]    # 2800 tokens > the floor
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 2048})
         self.assertEqual(code, 200)
         self.assertEqual(r["status"], "incomplete")
         self.assertEqual(r["incomplete_details"], {"reason": "max_output_tokens"})
-        self.assertEqual(r["output"][0]["status"], "incomplete")
+        # a reasoning item may lead the output now; the message is the one the cap cuts
+        msg = next(o for o in r["output"] if o["type"] == "message")
+        self.assertEqual(msg["status"], "incomplete")
         code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
 

@@ -11,6 +11,16 @@ REM   every unknown --flag is passed to the engine as given (--kv, --ple-io, --d
 REM   --spec is a bench option that is forwarded as the engine's --spec.
 REM Labels are consumed by :run and NEVER forwarded to the engine: deliberate SHIFT parsing,
 REM %* is NOT used inside the subroutine because it would include the label.
+REM BASELINE.md section 2: every configuration runs EXACTLY TWICE - execution 1 is a
+REM WARM-UP (caches/profile only, NEVER a reported measurement), execution 2 is the
+REM MEASURED run (the number recorded in the results). Each execution gets its own
+REM labelled output directory under the unique OUTDIR:
+REM     %OUTDIR%\logs\warmup\TAG\    warm-up scratch - excluded from reported measurements
+REM     %OUTDIR%\logs\measured\TAG\  the retained, identifiable measurement
+REM basalt-bench writes its per-run files into the --logs directory it is given
+REM (engine.log / engine-N.log, draft.log, quality_rows.txt - src/program/bench_sessions.cpp)
+REM and prints its report to stdout, which the script redirects into bench-raw.log;
+REM both channels carry [WARMUP 1/2 ...] / [MEASURED 2/2 ...] section labels.
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0.."
 
@@ -27,7 +37,20 @@ if not exist "%PRESET%" (
     echo ERROR: preset not found: %PRESET%
     exit /b 1
 )
-for /f "usebackq tokens=1-8 delims=|" %%A in (`powershell -NoProfile -Command "$j=(Get-Content -Raw '%PRESET%' ^| ForEach-Object { $_ -replace '(?m)^\s*//.*$','' }) ^| ConvertFrom-Json; $m=$j.models[0]; if (-not $m.model) { exit 1 }; @([IO.Path]::GetFullPath((Join-Path (Split-Path '%PRESET%') $m.model)), [string]$m.gpu, [string]$m.kv, [string]$m.'max-context', [string]$m.drafter, [string]$m.spec, [string]$m.'ple-io', [string]$m.'max-running') -join '|'"`) do (
+REM The 8 values are read by scripts\read-qwen4-preset.ps1 through powershell -File:
+REM no CMD metacharacters and no nested quoting - a failed parse prints the REAL
+REM reason on stderr (captured below) instead of a bare "could not read" line.
+set "PRESET_READER=%~dp0read-qwen4-preset.ps1"
+if not exist "%PRESET_READER%" (
+    echo ERROR: preset reader not found: %PRESET_READER%
+    exit /b 1
+)
+set "PRESET_OUT=%TEMP%\bench-5070-preset-%RANDOM%%RANDOM%.out"
+set "PRESET_ERR=%TEMP%\bench-5070-preset-%RANDOM%%RANDOM%.err"
+powershell -NoProfile -File "%PRESET_READER%" "%PRESET%" > "%PRESET_OUT%" 2> "%PRESET_ERR%"
+set "PRESET_RC=%ERRORLEVEL%"
+if not "%PRESET_RC%"=="0" goto :preset_read_failed
+for /f "usebackq tokens=1-8 delims=|" %%A in ("%PRESET_OUT%") do (
     set "P_MODEL=%%A"
     set "P_GPU=%%B"
     set "P_KV=%%C"
@@ -37,10 +60,9 @@ for /f "usebackq tokens=1-8 delims=|" %%A in (`powershell -NoProfile -Command "$
     set "P_PLE=%%G"
     set "P_MR=%%H"
 )
-if not defined P_MODEL (
-    echo ERROR: could not read the model path from %PRESET%
-    exit /b 1
-)
+del "%PRESET_OUT%" 2>nul
+if not defined P_MODEL goto :preset_read_failed
+del "%PRESET_ERR%" 2>nul
 if not defined P_GPU goto :preset_bad
 if not defined P_KV goto :preset_bad
 if not defined P_CTX goto :preset_bad
@@ -56,6 +78,22 @@ if defined PACK (
     set "MODEL_MODE=preset (%PRESET%)"
 )
 goto :got_model
+
+:preset_read_failed
+del "%PRESET_OUT%" 2>nul
+echo ERROR: preset parameter read failed for %PRESET% - powershell exit code %PRESET_RC%.
+if exist "%PRESET_ERR%" (
+    for %%S in ("%PRESET_ERR%") do if %%~zS GTR 0 (
+        echo Reason from the preset reader:
+        type "%PRESET_ERR%"
+    ) else (
+        echo        the preset reader printed no reason - stdout was empty or not 8 fields.
+    )
+    del "%PRESET_ERR%" 2>nul
+) else (
+    echo        no reason file was produced - powershell could not even start.
+)
+exit /b 1
 
 :preset_bad
 echo ERROR: preset did not yield all 8 values - model gpu kv max-context drafter spec ple-io max-running - from %PRESET%
@@ -95,6 +133,10 @@ if defined PACK (
 echo Baseline matrix B1..B7 -^> "%OUT%"
 echo model: "%MODEL_PATH%"  (%MODEL_MODE%)
 echo model: "%MODEL_PATH%"  (%MODEL_MODE%)>> "%OUT%"
+echo Procedure (BASELINE.md section 2): every configuration runs twice - first WARMUP ^(not a measurement^), second MEASURED ^(reported result^).
+echo Output trees: warm-up under "%OUTDIR%\logs\warmup\", measurement under "%OUTDIR%\logs\measured\".
+echo Procedure (BASELINE.md section 2): every configuration runs twice - first WARMUP ^(not a measurement^), second MEASURED ^(reported result^).>> "%OUT%"
+echo Output trees: warm-up under "%OUTDIR%\logs\warmup\", measurement under "%OUTDIR%\logs\measured\".>> "%OUT%"
 
 call :run "B1 dflash2 kv-int8 direct" --kv int8 --ple-io direct --drafter dflash2
 call :run "B2 mtp kv-int8 direct" --kv int8 --ple-io direct --drafter mtp
@@ -129,18 +171,33 @@ shift
 goto :collect
 :invoke
 set "TAG=%LABEL: =_%"
-set "LOGDIR=%OUTDIR%\logs\%TAG%"
+REM execution 1/2 = warm-up (never reported), execution 2/2 = measured (reported)
+set "PHASE=warmup"
+set "PHASE_TAG=[WARMUP 1/2 - not a measurement]"
+call :phase_run
+set "PHASE=measured"
+set "PHASE_TAG=[MEASURED 2/2 - reported result]"
+call :phase_run
+exit /b 0
+
+REM ---- :phase_run ------------------------------------------------------------
+REM One engine execution of the current LABEL/ARGS under %PHASE%/%PHASE_TAG%.
+REM %PHASE% chooses the labelled output directory (warmup vs measured); a failure
+REM increments FAILURES and returns 0 so the matrix keeps running, exactly as the
+REM single-run version did.
+:phase_run
+set "LOGDIR=%OUTDIR%\logs\%PHASE%\%TAG%"
 mkdir "%LOGDIR%" 2>nul
-echo === %LABEL% ===>> "%OUT%"
+echo === %PHASE_TAG% %LABEL% ===>> "%OUT%"
 echo CMD: "%BENCH%" %BENCH_GLOBAL% --logs "%LOGDIR%" %ARGS%>> "%OUT%"
-echo === %LABEL% ===
+echo === %PHASE_TAG% %LABEL% ===
 call "%BENCH%" %BENCH_GLOBAL% --logs "%LOGDIR%" %ARGS% >> "%OUT%" 2>&1
-if errorlevel 1 goto :run_failed
-echo    ok: %LABEL%
+if errorlevel 1 goto :phase_failed
+echo    ok %PHASE_TAG%: %LABEL%
 echo.>> "%OUT%"
 exit /b 0
-:run_failed
+:phase_failed
 set /a FAILURES+=1
-echo    FAILED: %LABEL% - see "%OUT%"
+echo    FAILED %PHASE_TAG%: %LABEL% - see "%OUT%"
 echo.>> "%OUT%"
 exit /b 0

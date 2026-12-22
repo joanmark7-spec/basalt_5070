@@ -199,7 +199,8 @@ class SlotRows(Slots):
         self.assertEqual(sorted((r["api"], r["model"]) for r in busy), [("anthropic", "basalt"), ("openai", "basalt")])
         for r in busy:
             self.assertEqual(r["state"], "decoding")
-            self.assertEqual(r["max_tokens"], 200)
+            # the Anthropic floor lifts a 200-token ask; the chat route keeps it
+            self.assertEqual(r["max_tokens"], 2048 if r["api"] == "anthropic" else 200)
             self.assertGreaterEqual(r["ttft_s"], 0.0)
             self.assertGreater(r["prompt_tokens"], 0)
             self.assertEqual(r["prefill_done"], r["prompt_tokens"])

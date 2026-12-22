@@ -647,6 +647,54 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(text, ThinkingEngine.ANSWER)
                 self.assertGreaterEqual(max(self.engine.caps), 1000, self.engine.caps)   # never the client's 1
 
+    def test_small_output_cap_with_reasoning_needs_no_explicit_budget(self):
+        """The small-cap floor leaves room for reasoning and the answer when the request sets no budget."""
+        for path in ("/v1/messages", "/v1/responses"):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    if path == "/v1/messages":
+                        body = {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
+                                "max_tokens": 1, "thinking": {"type": "enabled"}}
+                    else:
+                        body = {"model": "basalt", "input": "2+2?", "max_output_tokens": 1,
+                                "reasoning": {"effort": "high"}}
+                    body["stream"] = stream
+                    code, result = self.post(path, body)
+                    self.assertEqual(code, 200, result)
+                    self.assertGreaterEqual(max(self.engine.caps), 1000, self.engine.caps)
+                    if path == "/v1/messages":
+                        if stream:
+                            events = [json.loads(line[6:]) for line in result.splitlines()
+                                      if line.startswith("data: {")]
+                            thinking = "".join(e["delta"].get("thinking", "") for e in events
+                                               if e["type"] == "content_block_delta")
+                            answer = "".join(e["delta"].get("text", "") for e in events
+                                             if e["type"] == "content_block_delta")
+                            stop = [e["delta"]["stop_reason"] for e in events if e["type"] == "message_delta"][-1]
+                        else:
+                            thinking = "".join(e.get("thinking", "") for e in result["content"]
+                                               if e["type"] == "thinking")
+                            answer = "".join(e.get("text", "") for e in result["content"] if e["type"] == "text")
+                            stop = result["stop_reason"]
+                        self.assertEqual(stop, "end_turn")
+                    else:
+                        if stream:
+                            events = [json.loads(line[6:]) for line in result.splitlines()
+                                      if line.startswith("data: {")]
+                            thinking = "".join(e["delta"] for e in events
+                                               if e["type"] == "response.reasoning_text.delta")
+                            answer = "".join(e["delta"] for e in events
+                                             if e["type"] == "response.output_text.delta")
+                            self.assertEqual(events[-1]["type"], "response.completed")
+                        else:
+                            thinking = "".join(part["text"] for item in result["output"] if item["type"] == "reasoning"
+                                               for part in item["content"] if part["type"] == "reasoning_text")
+                            answer = "".join(part["text"] for item in result["output"] if item["type"] == "message"
+                                             for part in item["content"] if part["type"] == "output_text")
+                            self.assertEqual(result["status"], "completed")
+                    self.assertEqual(thinking, ThinkingEngine.THOUGHT)
+                    self.assertEqual(answer, ThinkingEngine.ANSWER)
+
     def test_anthropic_absent_max_tokens_uses_the_full_context(self):
         """[OWNER CONFIRM] Absent max_tokens / max_output_tokens: upstream at ddeec9a1a (characterized
         with serve/tests/test_a2_characterize.py run inside the upstream worktree) accepts the absence

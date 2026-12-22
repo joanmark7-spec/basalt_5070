@@ -84,7 +84,9 @@ class Replies(Base):
                             ("/v1/messages", [{"name": fn["name"], "input_schema": fn["parameters"]}])):
             for case, script, cap in (("valid", good, 200), ("malformed", good[:-2], 200), ("capped", good, 22)):
                 with self.subTest(path=path, case=case):
-                    self.serve(script)
+                    # /v1/messages raises an explicit cap below 2048; put a capped call beyond that floor.
+                    test_script = "p" * 2040 + script if path == "/v1/messages" and case == "capped" else script
+                    self.serve(test_script)
                     run = self.engine.generate
                     self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
                                                             for t in run(*a, **k))
@@ -208,7 +210,9 @@ class Replies(Base):
         self.assertEqual(self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": 17})[2], [])
         body = {"model": "m5", "messages": self.MSG, "max_tokens": 17, "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024},
                 "tools": [{"name": t["function"]["name"], "input_schema": t["function"]["parameters"]} for t in TOOLS]}
-        self.serve(reply)
+        prefix = '[THINK]ok[/THINK][TOOL_CALLS]get_weather[ARGS]'
+        pad = "p" * (2048 - len(Tok().encode(prefix, parse_special=True)))
+        self.serve('[THINK]ok[/THINK]' + pad + reply[len('[THINK]ok[/THINK]'):])
         with urllib.request.urlopen(urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(),
                                                            headers={"Content-Type": "application/json"}), timeout=20) as r:
             self.assertNotIn("tool_use", r.read().decode())

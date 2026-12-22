@@ -12,8 +12,9 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
 | Item | Value |
 |---|---|
 | Start SHA (A0 head, PR #1 head then) | `cd7cf76417ab8bea22c9a5daa0c559e0eb713abd` |
-| Substantive documentation commits (push #8 content) | `1639d76bc833eefed7e2f8e61ca33674e854b6f7` (S1 PLE-selection rule in runbook/template/plan) + `497842d339507de2b1ee0c9daaa3efc80a78ad1d` (handoff history corrections) — substantive = carries product content; `9e5a8db26…` (push #6) and `a9bf04da8…` (push #7) are earlier history, not identified as latest |
-| SHA-record-only commit (push #9) | `aeaee8a792b89f48bb71addbbc265aae9e5a522d` — adds ONLY §2 record/verification lines, no product content; record-only commits are pushes #5 (`41dda91c…`), #7 (`a9bf04da8…`) and #9 — distinct from substantive documentation commits |
+| Push history (reconstructed from git `cd7cf7641..HEAD`, not from labels; full per-push bullets in §2) | Pushes **#1–#4, #6, #8** = substantive content pushes (earlier documentation/code commits: A2–A7, corrective passes, audit fixes). Record-only commits inside #1–#8: push **#5** `41dda91ccecea5278514696eb844b44e60ded8e7`, push **#7** `a9bf04da836da544ceb0ecc9821bacdf8a1600ad`. Push **#9** = SHA-record-only `aeaee8a792b89f48bb71addbbc265aae9e5a522d`. Push **#10** = substantive: `caf267e76f065ab3a83c11a13d80ea3fae76649c` (handoff updates) + `5165f3fa5cabe40a06ddb4e20c98f0743374e860` (optimization-plan updates). Push **#11** = SHA-record-only `148f45678ffa59047b51d005505bcac0f9057123` |
+| Latest substantive optimization-plan commit before this fix | `5165f3fa5cabe40a06ddb4e20c98f0743374e860` (plan row 6 → `DEFERRED / UNMEASURED`) |
+| Previously verified SHA-record commit | `148f45678ffa59047b51d005505bcac0f9057123` (push #11; independently verified after that push: `ls-remote` + PR `headRefOid` match) |
 | Branch head (command-verified) | `git ls-remote fork refs/heads/nightly/rtx5070-optimization` — exact value in §2 (a file cannot contain the SHA of the commit that holds it; the head is always read from the remote) |
 | Branch | `nightly/rtx5070-optimization` (only branch worked on) |
 | `refs/remotes/upstream/main` | `ddeec9a1afbad838c5af2d14dbd84dae3260e474` (fetched at A0, exit 0) |
@@ -106,14 +107,30 @@ are labelled *command-verified* rather than "grade A" so the two axes never mix.
   (api_exit 0) returned `headRefOid` = `5165f3fa5cabe40a06ddb4e20c98f0743374e860`
   = remote branch SHA ✓, `baseRefName` = `qwen4-5070` ✓,
   `headRefName` = `nightly/rtx5070-optimization` ✓, state = open ✓.
+- Push #11 (SHA-record-only commit): non-force fast-forward `5165f3fa5..148f45678`,
+  exit 0 — documentation-only record lines (the push #10 range/head and both PR API
+  responses above), no product content. Independently verified after the push:
+  `ls-remote` = `148f45678ffa59047b51d005505bcac0f9057123` (exit 0); PR #1
+  (authenticated REST, token never printed, cache-busted, api_exit 0):
+  `headRefOid` = `148f45678ffa59047b51d005505bcac0f9057123` = remote branch SHA ✓,
+  `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
+  state = open ✓.
+- State before the Final Handoff Consistency Fix content push (command-verified):
+  `ls-remote` = `148f45678ffa59047b51d005505bcac0f9057123` (exit 0); PR #1
+  (cache-busted, api_exit 0, attempt 1 MATCH): `headRefOid` = remote ✓,
+  `baseRefName` = `qwen4-5070` ✓, `headRefName` = `nightly/rtx5070-optimization` ✓,
+  state = open ✓.
 - Self-reference limitation (stated accurately): **a commit cannot contain its
   own final SHA in a file it commits** — the SHA is computed over the file's
   bytes, so writing it in would change it. Record commits therefore cite the
   previous push's exact range and head (`9e5a8db26..a9bf04da8`,
-  `a9bf04da8..497842d33`, `497842d33..aeaee8a79`, `aeaee8a79..5165f3fa5` above);
-  each record commit is itself docs-only on top of the head it records, no SHA
-  is claimed as a final head unless independently verified with `git ls-remote`
-  (restated in the session's final message).
+  `a9bf04da8..497842d33`, `497842d33..aeaee8a79`, `aeaee8a79..5165f3fa5`,
+  `5165f3fa5..148f45678` above); each record commit is itself docs-only on top
+  of the head it records, and no earlier SHA is labelled the current final
+  head. For the Final Handoff Consistency Fix NO follow-up record-only commit
+  is created: this content commit updates the history, and the exact final
+  HEAD is verified externally after the push with `git ls-remote` and reported
+  in the session's final response.
 - Never pushed: `qwen4-5070`, upstream remote, any force, any rebase. PR #1 untouched
   beyond the head advancing with this branch.
 

@@ -28,17 +28,41 @@ try {
     $full = (Resolve-Path -LiteralPath $PresetPath).Path
     $text = [IO.File]::ReadAllText($full, [Text.Encoding]::UTF8)
 
-    # Strip // comments OUTSIDE string literals - same rule as serve/util/config_json.py
-    # (comment text is blanked with spaces; "https://..." inside a JSON string is kept).
+    # Strip // comments OUTSIDE string literals - same rule as
+    # serve/util/config_json.py, with correct JSON string escape handling:
+    #   outside a string an unescaped double quote starts a string;
+    #   inside a string a backslash escapes the next character, so an escaped
+    #   double quote does NOT end the string, a doubled backslash is one
+    #   literal backslash - parity is handled by skipping the escaped
+    #   character (i += 2), exactly like config_json.py;
+    #   only an unescaped double quote ends the string;
+    #   '//' outside a string blanks to the end of the line (the newline and
+    #   all other bytes are preserved; comment text is blanked with spaces so
+    #   JSON positions survive; "https://..." inside a JSON string is kept).
     $sb = New-Object System.Text.StringBuilder
     $quoted = $false
     $start = 0
     $i = 0
     while ($i -lt $text.Length) {
         $ch = $text[$i]
+        if ($quoted) {
+            if ($ch -eq [char]92) {
+                # backslash: skip the escaped character (parity handled here)
+                $i += 2
+                continue
+            }
+            if ($ch -eq [char]34) {
+                $quoted = $false
+            }
+            $i++
+            continue
+        }
         if ($ch -eq [char]34) {
-            $quoted = -not $quoted
-        } elseif ((-not $quoted) -and ($ch -eq '/') -and (($i + 1) -lt $text.Length) -and ($text[$i + 1] -eq '/')) {
+            $quoted = $true
+            $i++
+            continue
+        }
+        if (($ch -eq '/') -and (($i + 1) -lt $text.Length) -and ($text[$i + 1] -eq '/')) {
             $nl = $text.IndexOf([char]10, $i)
             if ($nl -lt 0) { $nl = $text.Length }
             [void]$sb.Append($text.Substring($start, $i - $start))

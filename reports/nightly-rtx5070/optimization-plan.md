@@ -42,6 +42,40 @@ that tests it; none is implemented here.
 | 9 | Prefill chunking for NVFP4 blobs: `--prefill auto:N` (auto picks 32768 for >1.5 MiB expert blobs) | `flags.toml:278-280` (flag existence = B, parser line found; benefit = C) | runbook X1 S1/S2 (and X7 ladder) | auto already optimal at the measured cells |
 | 10 | `--prefill-cpu-share` (default 0.6) on the 14600KF | `flags.toml:371-372` (B: flag exists; benefit = C) | runbook X4 (shares the PLE run) | CPU share movement changes <2% |
 
+### X1 S1 PLE-mode selection (identical rule to runbook R8 and template §6)
+
+**S1 PLE-mode selection (deterministic — runs after S1 recording, completes before S2):**
+
+1. **Cell validity.** A cell is valid iff all 3 repeats completed (exit 0) and each
+   repeat produced a parseable prefill-throughput value for the cell's context.
+   A PLE mode is eligible iff all FOUR of its S1 cells (2 prefill variants ×
+   2 contexts) are valid. If fewer than one mode is eligible → **`needs more data`**;
+   S2 does not start.
+2. **Prefill variants.** Within each eligible mode the representative prefill
+   variant is the one with the higher **64K cell median** (every median/spread is
+   computed only from that single cell's own 3 repeats — raw samples are never
+   pooled across cells, modes, or stages). Tie → smaller 64K cell spread (max−min)
+   → larger 16K cell median of the tied variants → else **`needs more data`**.
+3. **Representative configuration** per mode = (mode, representative prefill): its
+   64K cell median/spread is the mode's primary statistic; its 16K cell median
+   (same prefill) is the mode's guardrail statistic.
+4. **16K guardrail (existing threshold, S1 scope).** Each eligible mode's
+   representative 16K median must be ≥ the best valid 16K baseline among S1 cells
+   (the highest 16K cell median of the valid S1 cells) minus that best cell's own
+   spread (max−min). Modes that fail are ineligible.
+5. **64K primary (existing priority).** Among eligible modes the higher
+   representative 64K median wins. Tie → smaller representative 64K spread →
+   larger representative 16K median → else **`needs more data`**.
+6. **Stability gate (existing spread rule, S1 scope).** The primary winner must
+   clear the spread gate against the other eligible mode:
+   `median(winner) − median(other) > max(spread_winner, spread_other)` on the
+   representative 64K cells. If exactly one mode remains eligible, it is the
+   winner (no pairwise gate — there is no runner-up). If no mode clears all of
+   the above → **`needs more data`** — never choose a PLE mode arbitrarily.
+7. Only the winning MODE carries into S2 (the representative prefill variant does
+   not — S2 re-sweeps 4096/6144/16384). The S1 matrix (8 cells × 3 repeats),
+   thresholds, repeat counts, and the S2/S3 design are unchanged.
+
 Quality guard for every row: `docs/precision/qwen4-35b-a3b.md` KLD/top-1 must not
 worsen (BASELINE §5 criterion); tool-calling regressions in a real Claude Code
 session are disqualifying regardless of speed.

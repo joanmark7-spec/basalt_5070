@@ -175,15 +175,47 @@ below are FIXED; no post-hoc edits — a change = a new dated card.
 
 | Stage | Design | Decision rule (pre-registered) |
 |---|---|---|
-| **S1** | the 8 cells above, **3 repeats each**; everything else at preset defaults (`--drafter dflash2` `:231`, `--kv int8` `:64`, `--max-running 1` `:211`, `--seed` fixed `:139`) | record all 24 runs; no selection yet |
+| **S1** | the 8 cells above, **3 repeats each**; everything else at preset defaults (`--drafter dflash2` `:231`, `--kv int8` `:64`, `--max-running 1` `:211`, `--seed` fixed `:139`) | record all 24 runs, then apply the **S1 PLE-mode selection rule** below (deterministic; no ad-hoc choice) |
 | **S2** | for the **winning PLE mode** from S1: `--prefill` **4096 / 6144 / 16384** (`:278`), **three repeats per candidate at BOTH context sizes — 16K and 64K** (6 cells, 18 runs), same protocol | **SCREENING only — not final acceptance.** Finalists are selected by the existing **64K median ranking rule** (the primary metric below): top two candidates by their S2 64K medians |
 | **S3** | the **top two finalists** from S2, **five repeats per finalist at BOTH context sizes — 16K and 64K** (2 finalists × 2 contexts × 5 = 20 runs), **ABBA interleaving** within each context block: run order `A B B A A B B A A B` (exactly 5 repeats per config per context) | **FINAL evaluation: all acceptance math uses S3 measurements only** — winner by the pre-registered rule below |
 
+**S1 PLE-mode selection (deterministic — runs after S1 recording, completes before S2):**
+
+1. **Cell validity.** A cell is valid iff all 3 repeats completed (exit 0) and each
+   repeat produced a parseable prefill-throughput value for the cell's context.
+   A PLE mode is eligible iff all FOUR of its S1 cells (2 prefill variants ×
+   2 contexts) are valid. If fewer than one mode is eligible → **`needs more data`**;
+   S2 does not start.
+2. **Prefill variants.** Within each eligible mode the representative prefill
+   variant is the one with the higher **64K cell median** (every median/spread is
+   computed only from that single cell's own 3 repeats — raw samples are never
+   pooled across cells, modes, or stages). Tie → smaller 64K cell spread (max−min)
+   → larger 16K cell median of the tied variants → else **`needs more data`**.
+3. **Representative configuration** per mode = (mode, representative prefill): its
+   64K cell median/spread is the mode's primary statistic; its 16K cell median
+   (same prefill) is the mode's guardrail statistic.
+4. **16K guardrail (existing threshold, S1 scope).** Each eligible mode's
+   representative 16K median must be ≥ the best valid 16K baseline among S1 cells
+   (the highest 16K cell median of the valid S1 cells) minus that best cell's own
+   spread (max−min). Modes that fail are ineligible.
+5. **64K primary (existing priority).** Among eligible modes the higher
+   representative 64K median wins. Tie → smaller representative 64K spread →
+   larger representative 16K median → else **`needs more data`**.
+6. **Stability gate (existing spread rule, S1 scope).** The primary winner must
+   clear the spread gate against the other eligible mode:
+   `median(winner) − median(other) > max(spread_winner, spread_other)` on the
+   representative 64K cells. If exactly one mode remains eligible, it is the
+   winner (no pairwise gate — there is no runner-up). If no mode clears all of
+   the above → **`needs more data`** — never choose a PLE mode arbitrarily.
+7. Only the winning MODE carries into S2 (the representative prefill variant does
+   not — S2 re-sweeps 4096/6144/16384). The S1 matrix (8 cells × 3 repeats),
+   thresholds, repeat counts, and the S2/S3 design are unchanged.
+
 **Winner rule (pre-registered) — sample-source rule (no cross-stage pooling):**
-every statistic below is computed from a SINGLE stage's repeats: S2 feeds only the
-screening ranking and the 16K baseline; S3 feeds every final median and spread; S1
-is recording-only (its "no selection" cell rule means S1 samples never enter
-acceptance math).
+every statistic below is computed from a SINGLE stage's repeats: S1 feeds only the
+S1 PLE-mode selection above (scoped to S1, never pooled across cells/modes/stages);
+S2 feeds only the screening ranking and the 16K baseline; S3 feeds every final
+median and spread — S1 samples never enter the S2/S3 acceptance math.
 
 - **primary selection metric = 64K prefill throughput** (median of the repeats);
   S2 screening ranks candidates by their **S2 64K medians**, and the final
@@ -240,7 +272,7 @@ where a value is still `[OWNER CONFIRM]`.
 
 | X | Question | Parser citations | Status in this runbook |
 |---|---|---|---|
-| **X1** | **PLE × prefill × context matrix** (S1: `direct\|ram` × `auto\|8192` × 16K/64K, 8 cells × 3, recording-only; S2: prefill 4096/6144/16384 for the winning PLE mode at both contexts, 3 repeats — SCREENING, finalists by 64K median; S3: top two finalists at both contexts, 5 repeats, ABBA — FINAL evaluation) — pre-registered winner rule, 64K primary / 16K guardrail (S3 16K vs best valid S2 16K baseline) / spread gate from S3 64K samples only / `needs more data` | `:52`, `:278`, `:107`, `:64`, `:211`, `:231`, `:139` | **in (R8), restored definition** |
+| **X1** | **PLE × prefill × context matrix** (S1: `direct\|ram` × `auto\|8192` × 16K/64K, 8 cells × 3, then the deterministic PLE-mode selection rule (R8); S2: prefill 4096/6144/16384 for the winning PLE mode at both contexts, 3 repeats — SCREENING, finalists by 64K median; S3: top two finalists at both contexts, 5 repeats, ABBA — FINAL evaluation) — pre-registered winner rule, 64K primary / 16K guardrail (S3 16K vs best valid S2 16K baseline) / spread gate from S3 64K samples only / `needs more data` | `:52`, `:278`, `:107`, `:64`, `:211`, `:231`, `:139` | **in (R8), restored definition** |
 | X2 | drafter/spec: off vs MTP vs DFlash2 | `:228`, `:231` | in (R7 pairs) |
 | X3 | concurrency shape: `--max-running 1` vs `2` | `:211` | in (R7 pairs) |
 | X4 | PLE IO: `direct` vs `ram` | `:52-53` | **in** (R10 minimal path, after X1 S1) |

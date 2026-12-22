@@ -26,21 +26,22 @@ from serve.handler_body import _checked_max_tokens, _clean_log_token
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
 
-# The minimum output floor (Anthropic and Responses layers): a reply needs room to close its thinking and
-# answer, so an absent cap (None) becomes 4096 and a cap below OUTPUT_FLOOR_MIN is raised to it - the owner's
-# fix for "max tokens reached while thinking" on max_tokens: 1. The OpenAI chat path and the explicit 0/-1
-# "rest of the context" convention keep their meaning (its tests pin small max_tokens behavior).
+# The minimum output floor (Anthropic and Responses layers) - a DELIBERATE DIVERGENCE from upstream
+# (reference ddeec9a1a, A2 characterization): Claude Desktop sends max_tokens: 1 pings, which ended the
+# turn with "max tokens reached while thinking, no answer". An EXPLICIT int n with 0 < n < 2048 is
+# lifted to min(2048, available). Absent, null, 0, -1, bool, other types and n >= 2048 keep upstream's
+# behavior exactly (absent/null and 0/-1 = the rest of the context; bool/types = 400 in the request
+# check). The OpenAI chat path is not floored. The overflow check stays before the floor.
 OUTPUT_FLOOR_MIN = 2048
-OUTPUT_FLOOR_ABSENT = 4096
 
 
-def _floored_cap(cap: int, room: int) -> int:
-    """The floor for a PRESENT cap once the prompt is measured: raise it to OUTPUT_FLOOR_MIN, never past the
-    room the overflow check allows (a one-token room keeps answering with the cap it was given). An absent
-    cap stays 0 through the overflow check and is floored to at most OUTPUT_FLOOR_ABSENT afterwards."""
-    if 0 < cap < OUTPUT_FLOOR_MIN:
-        return min(max(cap, OUTPUT_FLOOR_MIN), room)
-    return cap
+def _floored_output_cap(raw, available: int) -> int | None:
+    """The floored cap for an EXPLICIT small n, or None when the floor does not apply.
+    `raw` is the request field as received; `available` is the answer room the overflow check already
+    allowed. A non-positive room never receives a floor, and no zero or negative limit is produced."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 < raw < OUTPUT_FLOOR_MIN and available > 0:
+        return min(OUTPUT_FLOOR_MIN, available)
+    return None
 
 
 class ChatRoutes:
@@ -265,10 +266,9 @@ class ChatRoutes:
             cap = req.get("max_output_tokens")
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, cap or 0,
                                                       force=force, image_access=self._image_access())
-            if cap is None:
-                max_new = min(max_new, OUTPUT_FLOOR_ABSENT)   # absent: at most 4096, the room if it is smaller
-            else:
-                max_new = _floored_cap(max_new, self.svc.engine.max_context - CTX_SLACK - len(ids))
+            floored = _floored_output_cap(cap, self.svc.engine.max_context - CTX_SLACK - len(ids))
+            if floored is not None:
+                max_new = floored
         except ResponsesError:
             raise
         except ValueError as e:                          # too long for the context, or an image without vision
@@ -302,12 +302,12 @@ class ChatRoutes:
         self.svc.load()
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
-        # the floor after the overflow check: the client's cap decided the 400 wording, the floor only lifts
-        # a present cap that fits (never past the room), and an absent cap to at most 4096
-        if req.get("max_tokens") is None:
-            max_new = min(max_new, OUTPUT_FLOOR_ABSENT)
-        else:
-            max_new = _floored_cap(max_new, self.svc.engine.max_context - CTX_SLACK - len(ids))
+        # the floor AFTER the overflow check (the client's cap decided the 400 wording); only an
+        # explicit 0 < n < 2048 is lifted, and only up to the available room
+        floored = _floored_output_cap(req.get("max_tokens"),
+                                      self.svc.engine.max_context - CTX_SLACK - len(ids))
+        if floored is not None:
+            max_new = floored
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         events = primed(self.svc.monitor.capture(
